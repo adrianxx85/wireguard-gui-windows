@@ -46,6 +46,7 @@ internal static class TunnelCommandRunner
         readonly string _name;
         readonly Drawing.Icon _image = TrayIcon.CreateIcon(TrayIcon.OffColor);
         readonly Forms.NotifyIcon _icon;
+        readonly Forms.Timer _startTimer = new() { Interval = 1 };
         readonly Forms.Timer _exitTimer = new() { Interval = (int)ResultDisplayTime.TotalMilliseconds };
         bool _exited;
 
@@ -64,7 +65,13 @@ internal static class TunnelCommandRunner
             _icon.BalloonTipClicked += (_, _) => ExitThread();
             _icon.BalloonTipClosed += (_, _) => ExitThread();
             _exitTimer.Tick += (_, _) => ExitThread();
-            _ = RunAsync();
+            // Erst innerhalb der laufenden Nachrichtenschleife starten, damit ExitThread() nie vor Application.Run feuert.
+            _startTimer.Tick += (_, _) =>
+            {
+                _startTimer.Stop();
+                _ = RunAsync();
+            };
+            _startTimer.Start();
         }
 
         async Task RunAsync()
@@ -106,9 +113,10 @@ internal static class TunnelCommandRunner
                 {
                     UseShellExecute = true,
                     Verb = "runas",
-                    Arguments = DesktopShortcut.Arguments(_name, _action),
                 };
-                Process.Start(psi);
+                psi.ArgumentList.Add(TunnelCommand.Switch(_action));
+                psi.ArgumentList.Add(_name);
+                using var _ = Process.Start(psi);
                 return true;
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED (UAC abgebrochen)
@@ -121,6 +129,7 @@ internal static class TunnelCommandRunner
         {
             if (_exited) return;
             _exited = true;
+            _startTimer.Stop();
             _exitTimer.Stop();
             _icon.Visible = false;
             base.ExitThreadCore();
@@ -130,6 +139,7 @@ internal static class TunnelCommandRunner
         {
             if (disposing)
             {
+                _startTimer.Dispose();
                 _exitTimer.Dispose();
                 _icon.Dispose();
                 _image.Dispose();

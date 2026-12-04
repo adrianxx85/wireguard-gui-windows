@@ -8,6 +8,7 @@ public sealed class MainVm : ObservableObject
     readonly TunnelStore _store = new();
     bool _refreshing;
     int _logRequestVersion;
+    string? _profilesFingerprint;
 
     public MainVm() : this(App.IsAdmin) { }
 
@@ -294,14 +295,20 @@ public sealed class MainVm : ObservableObject
             {
                 try
                 {
-                    var states = await ManagerClient.GetStatesAsync();
+                    var (states, fingerprint) = await ManagerClient.GetStatesWithFingerprintAsync();
                     var wasUnavailable = ManagerUnavailable;
                     ManagerUnavailable = false;
                     var knownNames = Tunnels.Select(t => t.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var remoteNames = states.Select(s => s.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    if (wasUnavailable || !knownNames.SetEquals(remoteNames))
+                    var fingerprintChanged = fingerprint is not null && _profilesFingerprint is not null &&
+                        !string.Equals(fingerprint, _profilesFingerprint, StringComparison.Ordinal);
+                    if (fingerprint is not null && _profilesFingerprint is null)
+                        _profilesFingerprint = fingerprint;
+
+                    if ((wasUnavailable || !knownNames.SetEquals(remoteNames) || fingerprintChanged) && !Tunnels.Any(t => t.IsBusy))
                     {
                         await LoadViaManagerAsync();
+                        _profilesFingerprint = fingerprint;
                     }
                     else
                     {

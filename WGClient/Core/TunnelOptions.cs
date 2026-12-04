@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+
 namespace WGClient.Core;
 
 public enum RouteMode { FullTunnel, Split }
@@ -37,9 +40,9 @@ public sealed class TunnelOptions
         var peer = cfg.Peers.FirstOrDefault();
         var allowed = ConfigBuilder.SplitList(peer?.Get("AllowedIPs"));
 
-        var v4Default = allowed.Contains("0.0.0.0/0");
-        var v6Default = allowed.Contains("::/0");
-        var full = v4Default || (allowed.Contains("0.0.0.0/1") && allowed.Contains("128.0.0.0/1"));
+        var v4Default = HasNetwork(allowed, IPAddress.Any, 0);
+        var v6Default = HasNetwork(allowed, IPAddress.IPv6Any, 0);
+        var full = v4Default || (HasNetwork(allowed, IPAddress.Any, 1) && HasNetwork(allowed, IPAddress.Parse("128.0.0.0"), 1));
 
         return new TunnelOptions
         {
@@ -47,7 +50,7 @@ public sealed class TunnelOptions
             Mode = full ? RouteMode.FullTunnel : RouteMode.Split,
             // Bei Split-Importen wirkt der Schalter nicht; beim Wechsel auf "Gesamter Traffic" soll er dann an sein.
             KillSwitch = full ? ConfigBuilder.HasKillSwitch(cfg) : ConfigBuilder.SupportsKillSwitch(cfg),
-            IncludeIPv6 = v6Default || (allowed.Contains("::/1") && allowed.Contains("8000::/1")),
+            IncludeIPv6 = v6Default || (HasNetwork(allowed, IPAddress.IPv6Any, 1) && HasNetwork(allowed, IPAddress.Parse("8000::"), 1)),
             PreserveImportedRoutes = true,
             SplitAllowedIps = full ? "" : string.Join(", ", allowed),
             Endpoint = peer?.Get("Endpoint") ?? "",
@@ -56,6 +59,12 @@ public sealed class TunnelOptions
             PersistentKeepalive = int.TryParse(peer?.Get("PersistentKeepalive"), out var ka) ? ka : null,
         };
     }
+
+    static bool HasNetwork(IEnumerable<string> routes, IPAddress baseAddress, int prefixLength) =>
+        routes.Any(route => IPNetwork.TryParse(route, out var net) &&
+            net.PrefixLength == prefixLength &&
+            net.BaseAddress.AddressFamily == baseAddress.AddressFamily &&
+            net.BaseAddress.Equals(baseAddress));
 
     public void UpdateImportedDefaults(WgConfig cfg)
     {

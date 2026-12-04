@@ -25,6 +25,8 @@ public sealed class WgSection(string name)
     public void Set(string key, string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) { Remove(key); return; }
+        if (value.Contains('\r') || value.Contains('\n'))
+            throw new ArgumentException($"Der Wert für \"{key}\" darf keine Zeilenumbrüche enthalten.", nameof(value));
         var idx = Entries.FindIndex(e => Is(e, key));
         if (idx < 0) { Entries.Add(new WgEntry(key, value)); return; }
         Entries[idx] = new WgEntry(Entries[idx].Key, value);
@@ -82,16 +84,22 @@ public sealed class WgConfig
     public List<string> Validate()
     {
         var errors = new List<string>();
-        var iface = Interface;
-        if (iface is null) errors.Add("Sektion [Interface] fehlt.");
+        var interfaces = Sections.Where(s => s.Name.Equals("Interface", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (interfaces.Count == 0) errors.Add("Sektion [Interface] fehlt.");
         else
         {
-            if (iface.Get("PrivateKey") is null) errors.Add("PrivateKey fehlt in [Interface].");
+            if (interfaces.Count > 1) errors.Add("Es darf nur eine Sektion [Interface] vorhanden sein.");
+            var iface = interfaces[0];
+            var privateKey = iface.Get("PrivateKey");
+            if (privateKey is null) errors.Add("PrivateKey fehlt in [Interface].");
+            else if (!WgValidation.IsKey(privateKey)) errors.Add("PrivateKey in [Interface] ist ungültig.");
             if (iface.Get("Address") is null) errors.Add("Address fehlt in [Interface].");
         }
         var peers = Peers.ToList();
         if (peers.Count == 0) errors.Add("Mindestens ein [Peer] wird benötigt.");
         if (peers.Any(p => p.Get("PublicKey") is null)) errors.Add("Ein [Peer] hat keinen PublicKey.");
+        else if (peers.Any(p => !WgValidation.IsKey(p.Get("PublicKey")))) errors.Add("Ein [Peer] hat einen ungültigen PublicKey.");
+        if (peers.Any(p => p.Get("PresharedKey") is { } psk && !WgValidation.IsKey(psk))) errors.Add("Ein [Peer] hat einen ungültigen PresharedKey.");
         return errors;
     }
 

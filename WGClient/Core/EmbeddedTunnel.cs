@@ -187,7 +187,8 @@ public static class EmbeddedTunnel
             if (ns <= 0 || ticks > DateTime.MaxValue.Ticks - DateTime.UnixEpoch.Ticks) continue;
             var text = data.Slice(start + 8, LogLineText);
             var end = text.IndexOf((byte)0);
-            if (end <= 0) continue;
+            if (end < 0) end = text.Length;
+            if (end == 0) continue;
             // Gleiches Format wie "wireguard.exe /dumplog" (invariant, damit sich beide Logs nach Zeit mischen lassen).
             var time = DateTime.UnixEpoch.AddTicks(ticks).ToLocalTime();
             lines.Add(string.Create(CultureInfo.InvariantCulture, $"{time:yyyy-MM-dd HH:mm:ss.ffffff}: {Encoding.UTF8.GetString(text[..end])}"));

@@ -34,6 +34,8 @@ public partial class MainWindow : Window
         try { await _vm.LoadAsync(); }
         catch (Exception ex) { ShowError("Tunnel konnten nicht geladen werden", ex); }
 
+        if (_exiting) return;
+
         _tray = new TrayIcon(ShowFromTray, () => App.OpenUrl(App.CoffeeUrl), ExitApp);
         UpdateTray();
         _timer.Start();
@@ -41,8 +43,8 @@ public partial class MainWindow : Window
         if (_vm.IsAdmin)
         {
             // .conf als Startargument (z. B. "Öffnen mit") sowie ggf. während des Starts eingereihte Imports
-            var arg = App.FindConfArg(Environment.GetCommandLineArgs().Skip(1));
-            if (arg is not null) ImportFile(arg);
+            foreach (var arg in App.FindConfArgs(Environment.GetCommandLineArgs().Skip(1)))
+                ImportFile(arg);
             ImportPendingFiles();
         }
     }
@@ -270,18 +272,20 @@ public partial class MainWindow : Window
 
     void Window_DragOver(object sender, DragEventArgs e)
     {
-        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        var hasConf = e.Data.GetData(DataFormats.FileDrop) is string[] files &&
+            files.Any(f => f.EndsWith(".conf", StringComparison.OrdinalIgnoreCase) && File.Exists(f));
+        e.Effects = hasConf ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
 
     void Window_Drop(object sender, DragEventArgs e)
     {
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
-        var confs = files.Where(f => f.EndsWith(".conf", StringComparison.OrdinalIgnoreCase)).ToList();
+        var confs = files.Where(f => f.EndsWith(".conf", StringComparison.OrdinalIgnoreCase) && File.Exists(f)).ToList();
         if (confs.Count == 0) return;
         if (!_vm.IsAdmin)
         {
-            App.TryLaunchElevated(confs[0]);
+            App.TryLaunchElevated(confs.ToArray());
             return;
         }
         foreach (var f in confs) ImportFile(f);

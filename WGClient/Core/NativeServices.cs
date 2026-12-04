@@ -130,6 +130,9 @@ internal static class NativeServices
         var desc = new SERVICE_DESCRIPTION { lpDescription = description };
         if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, ref desc))
             throw new System.ComponentModel.Win32Exception();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (service.QueryStatus() == Status.StopPending && sw.Elapsed < TimeSpan.FromSeconds(15))
+            Thread.Sleep(250);
         if (service.QueryStatus() != Status.Running && !StartServiceW(service, 0, IntPtr.Zero))
         {
             var err = Marshal.GetLastWin32Error();

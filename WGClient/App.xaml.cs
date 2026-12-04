@@ -25,7 +25,7 @@ public partial class App : Application
         (typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(App).Assembly.GetName().Version?.ToString() ?? "unbekannt");
 
-    Mutex? _mutex;
+    WaitHandle? _mutex;
     Mutex? _presenceMutex;
     Mutex? _adminMarker;
     WaitHandle? _showEvent;
@@ -33,18 +33,18 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        var confArg = FindConfArg(e.Args);
+        var confArgs = FindConfArgs(e.Args);
 
         // .conf-Import („Öffnen mit“) erfordert Administratorrechte → direkt per UAC neu starten.
-        if (confArg is not null && !IsAdmin)
+        if (confArgs.Count > 0 && !IsAdmin)
         {
-            TryLaunchElevated(confArg);
+            TryLaunchElevated(confArgs.ToArray());
             Shutdown();
             return;
         }
 
         bool isFirst;
-        try { _mutex = new Mutex(true, MutexName, out isFirst); }
+        try { _mutex = CreateSessionMutex(MutexName, out isFirst); }
         catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
         {
             MessageBox.Show("WG Client kann nicht gestartet werden, weil ein anderer Prozess die Start-Sperre blockiert. " +
@@ -65,7 +65,7 @@ public partial class App : Application
                 Thread.Sleep(100);
                 try
                 {
-                    var candidate = new Mutex(true, MutexName, out isFirst);
+                    var candidate = CreateSessionMutex(MutexName, out isFirst);
                     if (isFirst) { _mutex = candidate; break; }
                     candidate.Dispose();
                 }
@@ -76,10 +76,13 @@ public partial class App : Application
         if (!isFirst)
         {
             // Läuft schon: ggf. .conf an die laufende Admin-Instanz übergeben, Fenster nach vorne holen, beenden
-            if (confArg is not null && IsAdmin)
+            if (confArgs.Count > 0 && IsAdmin)
             {
-                try { Core.TunnelStore.QueueImport(confArg); }
-                catch { /* ignorieren – Fenster trotzdem nach vorne holen */ }
+                foreach (var confArg in confArgs)
+                {
+                    try { Core.TunnelStore.QueueImport(confArg); }
+                    catch { /* ignorieren – Fenster trotzdem nach vorne holen */ }
+                }
             }
             SignalEvent(ShowEventName);
             Shutdown();
@@ -159,7 +162,7 @@ public partial class App : Application
         base.OnExit(e);
     }
 
-    public static bool TryLaunchElevated(string? argument = null)
+    public static bool TryLaunchElevated(params string[] arguments)
     {
         var exe = Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe)) return false;
@@ -169,9 +172,10 @@ public partial class App : Application
             {
                 UseShellExecute = true,
                 Verb = "runas",
-                Arguments = argument is null ? "" : $"\"{argument}\"",
             };
-            Process.Start(psi);
+            foreach (var arg in arguments)
+                if (!string.IsNullOrEmpty(arg)) psi.ArgumentList.Add(arg);
+            using var _ = Process.Start(psi);
             return true;
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED (UAC abgebrochen)
@@ -201,8 +205,8 @@ public partial class App : Application
         catch { /* ignorieren */ }
     }
 
-    public static string? FindConfArg(IEnumerable<string> args) =>
-        args.FirstOrDefault(a => a.EndsWith(".conf", StringComparison.OrdinalIgnoreCase) && File.Exists(a));
+    public static List<string> FindConfArgs(IEnumerable<string> args) =>
+        args.Where(a => a.EndsWith(".conf", StringComparison.OrdinalIgnoreCase) && File.Exists(a)).ToList();
 
     /// <summary>Öffnet eine HTTPS-URL über explorer.exe, damit der Browser nicht mit Administratorrechten startet.</summary>
     public static void OpenUrl(string url)
@@ -212,7 +216,7 @@ public partial class App : Application
         var explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
         var psi = new ProcessStartInfo(explorer) { UseShellExecute = false };
         psi.ArgumentList.Add(uri.AbsoluteUri);
-        Process.Start(psi);
+        using var _ = Process.Start(psi);
     }
 
     void OnUnhandled(object sender, DispatcherUnhandledExceptionEventArgs e)
@@ -223,11 +227,37 @@ public partial class App : Application
             Shutdown(1);
     }
 
-    // ---------- Win32 Event mit expliziter SDDL ----------
+    // ---------- Win32 Event/Mutex mit expliziter SDDL ----------
+
+    const int ErrorAccessDenied = 5;
+    const int ErrorAlreadyExists = 183;
+    // Erlaubt SYSTEM, Administratoren (auch bei Over-the-Shoulder-UAC) und dem Eigentümer die Koordination der Sitzungssperre.
+    const string SessionMutexSddl = "D:(A;;0x001F0001;;;SY)(A;;0x001F0001;;;BA)(A;;0x001F0001;;;OW)";
 
     sealed class NativeWaitHandle : WaitHandle
     {
         public NativeWaitHandle(SafeWaitHandle handle) => SafeWaitHandle = handle;
+    }
+
+    static WaitHandle CreateSessionMutex(string name, out bool createdNew)
+    {
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(SessionMutexSddl, 1, out var sd, IntPtr.Zero))
+        {
+            try
+            {
+                var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>(), lpSecurityDescriptor = sd };
+                var handle = CreateMutexW(ref sa, true, name);
+                var err = Marshal.GetLastWin32Error();
+                if (handle != IntPtr.Zero)
+                {
+                    createdNew = err != ErrorAlreadyExists;
+                    return new NativeWaitHandle(new SafeWaitHandle(handle, ownsHandle: true));
+                }
+                if (err == ErrorAccessDenied) throw new UnauthorizedAccessException();
+            }
+            finally { LocalFree(sd); }
+        }
+        return new Mutex(true, name, out createdNew);
     }
 
     static WaitHandle? TryCreateEventWithSddl(string name, string sddl)
@@ -265,6 +295,9 @@ public partial class App : Application
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern IntPtr CreateEventW(ref SECURITY_ATTRIBUTES sa, bool manualReset, bool initialState, string name);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateMutexW(ref SECURITY_ATTRIBUTES sa, bool initialOwner, string name);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr LocalFree(IntPtr hMem);

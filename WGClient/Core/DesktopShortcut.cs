@@ -27,8 +27,10 @@ internal static class DesktopShortcut
     /// <returns>Pfad der erstellten (oder ersetzten) Verknüpfung.</returns>
     public static string Create(string tunnelName, TunnelAction action, string? directory = null)
     {
-        // Tunnelnamen sind bereinigt (TunnelStore.SanitizeName) – trotzdem keine Anführungszeichen in Argumente lassen.
-        if (string.IsNullOrWhiteSpace(tunnelName) || tunnelName.Contains('"'))
+        // Tunnelnamen sind bereinigt (TunnelStore.SanitizeName) – trotzdem keine Anführungszeichen oder Pfadzeichen zulassen.
+        if (string.IsNullOrWhiteSpace(tunnelName) || tunnelName.Contains('"') ||
+            tunnelName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            tunnelName.Contains("..", StringComparison.Ordinal))
             throw new ArgumentException("Ungültiger Tunnelname.", nameof(tunnelName));
 
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("Programmpfad unbekannt.");

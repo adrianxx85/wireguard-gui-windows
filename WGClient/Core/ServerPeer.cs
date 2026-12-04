@@ -10,7 +10,7 @@ public static class ServerPeer
     {
         // Der Server routet nur die Tunnel-Adressen dieses Geräts hierher (Host-Routen).
         var hostRoutes = ConfigBuilder.SplitList(addresses)
-            .Select(a => IPAddress.TryParse(a.Split('/')[0], out var ip) ? ip : null)
+            .Select(a => Cidr.TryParseIp(a.Split('/')[0], out var ip) ? ip : null)
             .OfType<IPAddress>()
             .Select(ip => $"{ip}/{(ip.AddressFamily == AddressFamily.InterNetwork ? 32 : 128)}")
             .ToList();

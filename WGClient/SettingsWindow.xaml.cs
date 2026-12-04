@@ -130,7 +130,7 @@ public partial class SettingsWindow : Window
             }
 
             UpdateStatus.Text = "Der offizielle WireGuard-Updater läuft …";
-            var killedByInstaller = await WireGuardUpdates.RunOfficialUpdaterAsync();
+            var killedByInstaller = await WireGuardUpdates.RunOfficialUpdaterAsync(_closing.Token);
             if (_closed) return;
             var installed = RefreshInstalledVersion();
             if (killedByInstaller && (installed is null || WireGuardUpdates.IsNewer(officialUpdate!, installed)))

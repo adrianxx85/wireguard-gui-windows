@@ -147,79 +147,127 @@ internal static class ManagerService
         return security;
     }
 
+    static NamedPipeServerStream CreatePipeInstance(string pipeName, PipeSecurity? security, bool firstInstance)
+    {
+        var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
+        return security is not null
+            ? NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte, options, 0, 0, security)
+            : new NamedPipeServerStream(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte, options);
+    }
+
     internal static async Task RunPipeServerAsync(
         string pipeName,
         PipeSecurity? security,
         Func<ManagerRequest, Task<ManagerResponse>> handler,
         CancellationToken token)
     {
+        const int maxConcurrentClients = 32;
+        using var clientSlots = new SemaphoreSlim(maxConcurrentClients, maxConcurrentClients);
         var activeClients = new List<Task>();
-        while (!token.IsCancellationRequested)
+        // Erste Instanz mit FirstPipeInstance erzwingen: verhindert das Anhängen an eine von Dritten besetzte Pipe.
+        NamedPipeServerStream? nextPipe = CreatePipeInstance(pipeName, security, firstInstance: true);
+        try
         {
-            NamedPipeServerStream pipe;
-            try
+            while (!token.IsCancellationRequested)
             {
-                pipe = security is not null
-                    ? NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security)
-                    : new NamedPipeServerStream(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-            }
-            catch when (token.IsCancellationRequested) { break; }
+                if (nextPipe is null)
+                {
+                    try { nextPipe = CreatePipeInstance(pipeName, security, firstInstance: false); }
+                    catch when (token.IsCancellationRequested) { break; }
+                    catch
+                    {
+                        try { await Task.Delay(100, token).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { break; }
+                        continue;
+                    }
+                }
 
-            try
-            {
-                await pipe.WaitForConnectionAsync(token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                await pipe.DisposeAsync().ConfigureAwait(false);
-                break;
-            }
-            catch
-            {
-                await pipe.DisposeAsync().ConfigureAwait(false);
-                continue;
-            }
+                var pipe = nextPipe;
+                nextPipe = null;
+                try
+                {
+                    await pipe.WaitForConnectionAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    await pipe.DisposeAsync().ConfigureAwait(false);
+                    break;
+                }
+                catch
+                {
+                    await pipe.DisposeAsync().ConfigureAwait(false);
+                    continue;
+                }
 
-            var clientTask = HandleClientAsync(pipe, handler, token);
-            activeClients.RemoveAll(t => t.IsCompleted);
-            activeClients.Add(clientTask);
+                // Folgeinstanz anlegen, solange die verbundene Instanz noch offen ist, damit die Pipe-ACL im Kernel bestehen bleibt.
+                if (!token.IsCancellationRequested)
+                {
+                    try { nextPipe = CreatePipeInstance(pipeName, security, firstInstance: false); }
+                    catch { /* wird oben mit Backoff erneut versucht */ }
+                }
+
+                try { await clientSlots.WaitAsync(token).ConfigureAwait(false); }
+                catch (OperationCanceledException)
+                {
+                    await pipe.DisposeAsync().ConfigureAwait(false);
+                    break;
+                }
+
+                var clientTask = HandleClientAsync(pipe, handler, clientSlots, token);
+                activeClients.RemoveAll(t => t.IsCompleted);
+                activeClients.Add(clientTask);
+            }
         }
-
-        if (activeClients.Count > 0)
-            await Task.WhenAll(activeClients).ConfigureAwait(false);
+        finally
+        {
+            if (nextPipe is not null) await nextPipe.DisposeAsync().ConfigureAwait(false);
+            if (activeClients.Count > 0) await Task.WhenAll(activeClients).ConfigureAwait(false);
+        }
     }
 
     static async Task HandleClientAsync(
         NamedPipeServerStream pipe,
         Func<ManagerRequest, Task<ManagerResponse>> handler,
+        SemaphoreSlim clientSlots,
         CancellationToken token)
     {
-        await using (pipe)
+        try
         {
-            try
+            await using (pipe)
             {
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                readCts.CancelAfter(TimeSpan.FromSeconds(10));
-                var request = await ManagerProtocol.ReadMessageAsync<ManagerRequest>(pipe, ManagerProtocol.MaxRequestBytes, readCts.Token)
-                    .ConfigureAwait(false);
-                if (request is null) return;
+                try
+                {
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    readCts.CancelAfter(TimeSpan.FromSeconds(10));
+                    var request = await ManagerProtocol.ReadMessageAsync<ManagerRequest>(pipe, ManagerProtocol.MaxRequestBytes, readCts.Token)
+                        .ConfigureAwait(false);
+                    if (request is null) return;
 
-                ManagerResponse response;
-                try { response = await handler(request).ConfigureAwait(false); }
-                catch (Exception ex) { response = new ManagerResponse(false, ex.Message); }
+                    ManagerResponse response;
+                    try { response = await handler(request).ConfigureAwait(false); }
+                    catch (Exception ex) { response = new ManagerResponse(false, ex.Message); }
 
-                await ManagerProtocol.WriteMessageAsync(pipe, response, token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) { }
-            catch (IOException) { }
-            catch (Exception ex)
-            {
-                try { await ManagerProtocol.WriteMessageAsync(pipe, new ManagerResponse(false, ex.Message), token).ConfigureAwait(false); }
-                catch { /* Client bereits getrennt */ }
+                    using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    writeCts.CancelAfter(TimeSpan.FromSeconds(15));
+                    await ManagerProtocol.WriteMessageAsync(pipe, response, writeCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (IOException) { }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        writeCts.CancelAfter(TimeSpan.FromSeconds(5));
+                        await ManagerProtocol.WriteMessageAsync(pipe, new ManagerResponse(false, ex.Message), writeCts.Token).ConfigureAwait(false);
+                    }
+                    catch { /* Client bereits getrennt */ }
+                }
             }
         }
+        finally { clientSlots.Release(); }
     }
 
     // ---------- Strikte Befehlsausführung (Allowlist) ----------
@@ -229,7 +277,7 @@ internal static class ManagerService
         {
             "ping" => new ManagerResponse(true),
             "list" => new ManagerResponse(true, Tunnels: BuildSnapshots()),
-            "states" => new ManagerResponse(true, States: await QueryStatesAsync().ConfigureAwait(false)),
+            "states" => await QueryStatesResponseAsync().ConfigureAwait(false),
             "connect" => await ConnectTunnelAsync(request.Name).ConfigureAwait(false),
             "disconnect" => await DisconnectTunnelAsync(request.Name).ConfigureAwait(false),
             "log" => await ReadLogAsync(request.Name).ConfigureAwait(false),
@@ -253,18 +301,7 @@ internal static class ManagerService
     {
         var effective = ConfigBuilder.Build(original, options);
         var usesManualRoutes = ConfigBuilder.UsesManualRoutes(original);
-        string routingSummary;
-        if (usesManualRoutes)
-        {
-            routingSummary = "Manuelle Routen (Table = off)";
-        }
-        else
-        {
-            var summary = options.Mode == RouteMode.Split
-                ? "Split-Tunnel: " + (string.IsNullOrWhiteSpace(options.SplitAllowedIps) ? "—" : options.SplitAllowedIps)
-                : "Gesamter Traffic" + (options.AllowLan ? " · LAN erreichbar" : "") + (options.IncludeIPv6 ? " · inkl. IPv6" : "");
-            routingSummary = ConfigBuilder.HasKillSwitch(effective) ? summary + " · Kill-Switch" : summary;
-        }
+        var routingSummary = ConfigBuilder.DescribeRouting(original, options, effective);
 
         // Sicherheit: PrivateKey und PresharedKey werden NIEMALS über die Pipe übertragen.
         return new TunnelSnapshot(
@@ -299,9 +336,10 @@ internal static class ManagerService
         return result;
     }
 
-    static async Task<List<TunnelStateSnapshot>> QueryStatesAsync()
+    static async Task<ManagerResponse> QueryStatesResponseAsync()
     {
         var store = CreateStore();
+        var fingerprint = store.GetProfilesFingerprint();
         var result = new List<TunnelStateSnapshot>();
         foreach (var name in store.ListNames())
         {
@@ -309,7 +347,7 @@ internal static class ManagerService
             var stats = state == TunnelState.Running ? await WireGuardService.GetStatsAsync(name).ConfigureAwait(false) : null;
             result.Add(new TunnelStateSnapshot(name, state, stats));
         }
-        return result;
+        return new ManagerResponse(true, States: result, ProfilesFingerprint: fingerprint);
     }
 
     /// <summary>Verbindet ohne Pipe (erhöhter Prozess, Manager-Dienst nicht erreichbar).</summary>

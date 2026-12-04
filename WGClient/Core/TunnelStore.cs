@@ -92,15 +92,8 @@ public sealed partial class TunnelStore
         return path;
     }
 
-    static void WriteProtectedFile(string path, string text)
+    static void WriteNewProtectedFile(string path, string text)
     {
-        CheckedFile(path, out var exists);
-        if (exists)
-        {
-            File.WriteAllText(path, text);
-            return;
-        }
-
         var security = new FileSecurity();
         security.SetOwner(AdministratorsSid);
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -110,6 +103,19 @@ public sealed partial class TunnelStore
             4096, FileOptions.None, security);
         using var writer = new StreamWriter(stream);
         writer.Write(text);
+    }
+
+    static void WriteProtectedFileAtomic(string path, string text)
+    {
+        var target = CheckedFile(path);
+        var dir = Path.GetDirectoryName(target) ?? throw new IOException("Ungültiger Zielpfad.");
+        var staged = Path.Combine(dir, $"{Guid.NewGuid():N}.tmp");
+        try
+        {
+            WriteNewProtectedFile(staged, text);
+            File.Move(staged, target, overwrite: true);
+        }
+        finally { File.Delete(staged); }
     }
 
     static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
@@ -134,7 +140,7 @@ public sealed partial class TunnelStore
         try
         {
             // Erst vollständig schreiben, dann umbenennen: die laufende Instanz sieht nie eine halb geschriebene Datei.
-            WriteProtectedFile(staged, Path.GetFullPath(path));
+            WriteNewProtectedFile(staged, Path.GetFullPath(path));
             File.Move(staged, Path.Combine(Root, id + ".txt"));
         }
         finally { File.Delete(staged); }
@@ -200,6 +206,19 @@ public sealed partial class TunnelStore
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(name => name, StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Kompakter Änderungsstand der Profil-Dateien, damit Standardbenutzer-UIs Änderungen erkennen.</summary>
+    internal string GetProfilesFingerprint()
+    {
+        var entries = new DirectoryInfo(TunnelsDir).EnumerateFiles()
+            .Where(f => f.Extension.Equals(ProfileExtension, StringComparison.OrdinalIgnoreCase) ||
+                        f.Extension.Equals(".conf", StringComparison.OrdinalIgnoreCase) ||
+                        f.Extension.Equals(".json", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(f => $"{f.Name}:{f.Length}:{f.LastWriteTimeUtc.Ticks}");
+        var payload = System.Text.Encoding.UTF8.GetBytes(string.Join('|', entries));
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload));
+    }
+
     const string ProfileExtension = ".wgprofile";
     static string ProfilePath(string name) => Path.Combine(TunnelsDir, name + ProfileExtension);
 
@@ -224,14 +243,7 @@ public sealed partial class TunnelStore
 
     public void SaveProfile(string name, string config, TunnelOptions options)
     {
-        var path = CheckedFile(ProfilePath(name));
-        var staged = Path.Combine(TunnelsDir, $"{Guid.NewGuid():N}.tmp");
-        try
-        {
-            WriteProtectedFile(staged, JsonSerializer.Serialize(new Profile(config, options), Json));
-            File.Move(staged, path, overwrite: true);
-        }
-        finally { File.Delete(staged); }
+        WriteProtectedFileAtomic(ProfilePath(name), JsonSerializer.Serialize(new Profile(config, options), Json));
 
         // Veraltete Klartext-Dateien (vor 1.3.1) nach erfolgreicher Migration/Aktualisierung entfernen.
         foreach (var legacy in new[] { Path.Combine(TunnelsDir, name + ".conf"), Path.Combine(TunnelsDir, name + ".json") })
@@ -256,8 +268,8 @@ public sealed partial class TunnelStore
         CheckedFile(Path.Combine(ActiveDir, "log.bin"));
     }
 
-    /// <summary>Schreibt die effektive Konfiguration; der Dateiname bestimmt den Tunnelnamen.</summary>
-    public void WriteActive(string name, string text) => WriteProtectedFile(ActivePath(name), text);
+    /// <summary>Schreibt die effektive Konfiguration atomar; der Dateiname bestimmt den Tunnelnamen.</summary>
+    public void WriteActive(string name, string text) => WriteProtectedFileAtomic(ActivePath(name), text);
 
     public void Delete(string name)
     {

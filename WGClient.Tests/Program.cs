@@ -1,7 +1,10 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using WGClient.Core;
 using WGClient.ViewModels;
@@ -451,6 +454,169 @@ Run("DesktopShortcut.Create writes a shell link", () =>
         DesktopShortcut.Create("home", TunnelAction.Toggle, dir); // vorhandene Verknüpfung wird ersetzt
     }
     finally { System.IO.Directory.Delete(dir, recursive: true); }
+});
+
+Run("DesktopShortcut.Create rejects path traversal and invalid characters", () =>
+{
+    var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "WGClientTest_" + Guid.NewGuid().ToString("N"));
+    System.IO.Directory.CreateDirectory(dir);
+    try
+    {
+        foreach (var bad in new[] { "..\\evil", "a/b", "a:b", "a\"b" })
+        {
+            var rejected = false;
+            try { DesktopShortcut.Create(bad, TunnelAction.Connect, dir); }
+            catch (ArgumentException) { rejected = true; }
+            Assert(rejected, $"should reject {bad}");
+        }
+    }
+    finally { System.IO.Directory.Delete(dir, recursive: true); }
+});
+
+Run("ManagerProtocol.ReadMessageAsync buffered chunks and max-size enforcement", () =>
+{
+    var bigLog = new string('x', 20_000);
+    var ms = new MemoryStream();
+    ManagerProtocol.WriteMessageAsync(ms, new ManagerResponse(true, Log: bigLog), CancellationToken.None).GetAwaiter().GetResult();
+    ms.Position = 0;
+    var parsed = ManagerProtocol.ReadMessageAsync<ManagerResponse>(ms, ManagerProtocol.MaxResponseBytes, CancellationToken.None).GetAwaiter().GetResult();
+    Assert(parsed is { Ok: true } && parsed.Log == bigLog, "large buffered response round-trip");
+
+    ms.Position = 0;
+    var tooBig = false;
+    try { ManagerProtocol.ReadMessageAsync<ManagerResponse>(ms, 1024, CancellationToken.None).GetAwaiter().GetResult(); }
+    catch (InvalidDataException) { tooBig = true; }
+    Assert(tooBig, "oversized message rejected");
+});
+
+Run("ManagerClient verifies pipe owner SID and RunPipeServerAsync enforces FirstPipeInstance", () =>
+{
+    var pipeName = "WGClientSecTest_" + Guid.NewGuid().ToString("N");
+    using var cts = new CancellationTokenSource();
+    var serverTask = ManagerService.RunPipeServerAsync(pipeName, security: null,
+        _ => Task.FromResult(new ManagerResponse(true)), cts.Token);
+    try
+    {
+        // Eigener Benutzer als erwarteter Besitzer passt; LocalSystem muss bei diesem Test-Server fehlschlagen.
+        using var identity = WindowsIdentity.GetCurrent();
+        Assert(ManagerClient.PingAsync(pipeName, expectedOwner: identity.User).GetAwaiter().GetResult(), "current user owner accepted");
+        var wrongOwnerRejected = false;
+        try { ManagerClient.ListAsync(pipeName, expectedOwner: ManagerClient.SystemSid).GetAwaiter().GetResult(); }
+        catch (UnauthorizedAccessException) { wrongOwnerRejected = true; }
+        Assert(wrongOwnerRejected, "mismatched pipe owner rejected");
+
+        // Zweiter Server mit FirstPipeInstance auf demselben Namen muss scheitern (Schutz gegen Pipe-Squatting).
+        var squatFailed = false;
+        try
+        {
+            using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            ManagerService.RunPipeServerAsync(pipeName, security: null,
+                _ => Task.FromResult(new ManagerResponse(true)), cts2.Token).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { squatFailed = true; }
+        Assert(squatFailed, "second FirstPipeInstance server rejected");
+    }
+    finally
+    {
+        cts.Cancel();
+        serverTask.GetAwaiter().GetResult();
+    }
+});
+
+Run("WgConfig Validate checks keys, duplicate Interface and CRLF injection", () =>
+{
+    var valid = WgConfig.Parse(SampleConfig);
+    AssertEqual(0, valid.Validate().Count, "sample config valid");
+
+    var badKey = WgConfig.Parse(SampleConfig.Replace("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "not-a-key"));
+    Assert(badKey.Validate().Any(e => e.Contains("PrivateKey")), "invalid private key rejected");
+
+    var dupIface = WgConfig.Parse(SampleConfig + "\n[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n");
+    Assert(dupIface.Validate().Any(e => e.Contains("[Interface]")), "duplicate interface rejected");
+
+    var crlfRejected = false;
+    try { valid.Interface!.Set("DNS", "1.1.1.1\nPostUp = calc.exe"); }
+    catch (ArgumentException) { crlfRejected = true; }
+    Assert(crlfRejected, "CRLF value rejected in WgSection.Set");
+});
+
+Run("EmbeddedTunnel.ParseLog keeps full 512-byte line without null terminator", () =>
+{
+    var buf = new byte[8 + 520];
+    BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0), 0xbadbabe);
+    BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4), 0);
+    BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(8), 1_700_000_000_000_000_000L);
+    Array.Fill(buf, (byte)'A', 16, 512);
+    var lines = EmbeddedTunnel.ParseLog(buf);
+    AssertEqual(1, lines.Count, "512-byte line preserved");
+    Assert(lines[0].EndsWith(new string('A', 512)), "full 512 chars decoded");
+});
+
+Run("TunnelOptions.FromConfig detects non-canonical default IPv6 route", () =>
+{
+    var cfg = WgConfig.Parse(SampleConfig.Replace("0.0.0.0/0, ::/0", "0.0.0.0/0, 0::/0"));
+    var opts = TunnelOptions.FromConfig(cfg);
+    Assert(opts.Mode == RouteMode.FullTunnel && opts.IncludeIPv6 && opts.KillSwitch, "0::/0 recognized as default v6");
+});
+
+Run("WireGuardUpdates.ParseStandaloneRelease throws InvalidDataException on incomplete JSON", () =>
+{
+    var threwInvalidData = false;
+    try { WireGuardUpdates.ParseStandaloneRelease("{}"); }
+    catch (InvalidDataException) { threwInvalidData = true; }
+    Assert(threwInvalidData, "missing properties throw InvalidDataException");
+});
+
+Run("NewTunnelVm wizard validation, strict PeerHost and IPv6-only reset", () =>
+{
+    var vm = new NewTunnelVm(_ => false, [], ["192.168.178.0/24"]);
+    vm.Scenario = TunnelScenario.PointToPoint;
+    Assert(!vm.NextAsync().GetAwaiter().GetResult() && vm.Step == 1, "step 0 -> 1");
+
+    vm.Name = "p2p-test";
+    vm.Address = "10.99.0.2/32";
+    Assert(!vm.NextAsync().GetAwaiter().GetResult() && vm.Step == 2, "step 1 -> 2");
+    AssertEqual("10.99.0.1/32", vm.PeerAddress, "auto peer address set");
+
+    // Ungültige verkürzte/oktale IPv4-Adressen müssen in Point-to-Point abgelehnt werden.
+    vm.ServerPublicKey = WgKeys.PublicKey(WgKeys.GeneratePrivateKey());
+    vm.Endpoint = "peer.example.com:51820";
+    vm.PeerAddress = "010.99.0.1/32";
+    Assert(!vm.NextAsync().GetAwaiter().GetResult() && vm.Step == 2 && vm.Error is not null, "octal peer address rejected");
+    vm.PeerAddress = "10.99.1/32";
+    Assert(!vm.NextAsync().GetAwaiter().GetResult() && vm.Step == 2 && vm.Error is not null, "shortened peer address rejected");
+
+    // Wechsel zurück auf IPv6-only muss den alten automatischen IPv4-Peer leeren.
+    vm.PeerAddress = "10.99.0.1/32";
+    vm.Back();
+    vm.Address = "fd00:1::2/128";
+    Assert(!vm.NextAsync().GetAwaiter().GetResult() && vm.Step == 2, "back to step 2 with v6");
+    AssertEqual("", vm.PeerAddress, "stale auto v4 peer address cleared");
+
+    vm.PeerAddress = "fd00:1::1/128";
+    Assert(!vm.NextAsync().GetAwaiter().GetResult() && vm.Step == 3, "step 2 -> 3");
+    Assert(vm.NextAsync().GetAwaiter().GetResult() && vm.Result is not null, "wizard completed");
+    var built = WgConfig.Parse(vm.Result!.Value.Config);
+    AssertEqual(0, built.Validate().Count, "generated config valid");
+});
+
+Run("ServerPeer.Snippet uses strict IP parsing and masks PSK", () =>
+{
+    var pub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    var psk = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
+    var masked = ServerPeer.Snippet("laptop", pub, psk, "10.8.0.2/32, 010.0.0.1/32", maskPresharedKey: true);
+    Assert(masked.Contains("AllowedIPs = 10.8.0.2/32"), "valid v4 included");
+    Assert(!masked.Contains("8.0.0.1"), "octal v4 ignored");
+    Assert(!masked.Contains(psk) && masked.Contains("(verborgen)"), "psk masked");
+});
+
+Run("TunnelVm normalizes Keepalive 0 to null", () =>
+{
+    var cfg = WgConfig.Parse(SampleConfig);
+    var vm = new TunnelVm("test", cfg, TunnelOptions.FromConfig(cfg));
+    vm.KeepaliveText = "0";
+    Assert(vm.TryGetOptions(out var opts, out _), "keepalive 0 valid");
+    Assert(opts.PersistentKeepalive is null, "keepalive 0 normalized to null");
 });
 
 Console.WriteLine($"Tests: {passed} passed, {failed} failed.");

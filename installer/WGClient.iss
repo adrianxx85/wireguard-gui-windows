@@ -88,7 +88,7 @@ Filename: "{tmp}\dotnet-desktop-runtime.exe"; Parameters: "/install /quiet /nore
 #ifndef Standalone
 Filename: "{tmp}\wireguard-installer.exe"; StatusMsg: "Installiere WireGuard ..."; Check: ShouldInstallWireGuard; Flags: waituntilterminated
 #endif
-Filename: "{app}\{#MyAppExe}"; Parameters: "/install-manager"; StatusMsg: "Richte WG-Client-Dienst ein ..."; Check: IsDotNetInstalled; Flags: waituntilterminated runhidden
+Filename: "{app}\{#MyAppExe}"; Parameters: "/install-manager"; StatusMsg: "Richte WG-Client-Dienst ein ..."; Check: IsDotNetInstalled; AfterInstall: CheckManagerServiceInstalled; Flags: waituntilterminated runhidden
 Filename: "{app}\{#MyAppExe}"; Description: "WG Client jetzt starten"; Flags: postinstall nowait skipifsilent runascurrentuser
 Filename: "{#CoffeeUrl}"; Description: "Gefällt dir WG Client? Spendier mir einen Kaffee (PayPal)"; Flags: postinstall shellexec nowait skipifsilent unchecked
 
@@ -448,6 +448,19 @@ begin
   ManagerWasRunning := False;
   if not StartServiceByName(ManagerServiceName) then
     Log('WGClientManager konnte nach Abbruch nicht neu gestartet werden.');
+end;
+
+procedure CheckManagerServiceInstalled;
+var
+  State: Integer;
+begin
+  State := ServiceStateByName(ManagerServiceName);
+  if (State = Running) or (State = StartPending) then Exit;
+  Log('WGClientManager läuft nach /install-manager nicht (Status: ' + IntToStr(State) + ').');
+  if not WizardSilent then
+    MsgBox('Der Dienst "WG Client Manager" konnte nicht eingerichtet oder gestartet werden.' + #13#10#13#10 +
+      'Wähle einen geschützten Installationsordner (z. B. unter Programme), damit Standardbenutzer Tunnel ohne Administratorrechte verbinden können.',
+      mbError, MB_OK);
 end;
 
 procedure RestartSavedTunnels;

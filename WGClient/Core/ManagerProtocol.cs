@@ -31,19 +31,21 @@ internal static class ManagerProtocol
     public static async Task<T?> ReadMessageAsync<T>(Stream stream, int maxBytes, CancellationToken token)
     {
         using var buffer = new MemoryStream();
-        var single = new byte[1];
+        var chunk = new byte[Math.Min(4096, Math.Max(64, maxBytes))];
         while (true)
         {
-            var read = await stream.ReadAsync(single, token).ConfigureAwait(false);
+            var read = await stream.ReadAsync(chunk, token).ConfigureAwait(false);
             if (read == 0)
             {
                 if (buffer.Length == 0) return default;
                 break;
             }
-            if (single[0] == (byte)'\n') break;
-            if (buffer.Length >= maxBytes)
+            var newline = Array.IndexOf(chunk, (byte)'\n', 0, read);
+            var count = newline >= 0 ? newline : read;
+            if (buffer.Length + count > maxBytes)
                 throw new InvalidDataException("Nachricht überschreitet die zulässige Größe.");
-            buffer.WriteByte(single[0]);
+            if (count > 0) buffer.Write(chunk, 0, count);
+            if (newline >= 0) break;
         }
         if (buffer.Length == 0) return default;
         var text = Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
@@ -77,4 +79,5 @@ internal sealed record ManagerResponse(
     TunnelState? State = null,
     List<TunnelSnapshot>? Tunnels = null,
     List<TunnelStateSnapshot>? States = null,
-    string? Log = null);
+    string? Log = null,
+    string? ProfilesFingerprint = null);

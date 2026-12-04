@@ -2,9 +2,15 @@
 #   build.ps1              -> dist\WGClient-Setup-<Version>.exe            (nutzt die installierte WireGuard-App)
 #   build.ps1 -Standalone  -> dist\WGClient-Standalone-Setup-<Version>.exe (bringt tunnel.dll/wireguard.dll mit)
 # Ergebnis der App: publish\WGClient.exe (fuer beide Editionen identisch)
-param([switch]$Standalone)
+param([switch]$Standalone, [switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+if (-not $SkipTests) {
+    Write-Host "==> Tests ausfuehren" -ForegroundColor Cyan
+    dotnet run --project "$root\WGClient.Tests\WGClient.Tests.csproj" -c Release
+    if ($LASTEXITCODE -ne 0) { throw "Tests fehlgeschlagen" }
+}
 
 Write-Host "==> App bauen (publish)" -ForegroundColor Cyan
 if (Test-Path "$root\publish") { Remove-Item "$root\publish" -Recurse -Force }

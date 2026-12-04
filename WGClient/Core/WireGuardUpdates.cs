@@ -90,29 +90,48 @@ internal static class WireGuardUpdates
 
     internal static StandaloneRelease ParseStandaloneRelease(string json)
     {
-        using var document = JsonDocument.Parse(json);
-        var release = document.RootElement;
-        var tag = release.GetProperty("tag_name").GetString();
-        if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean() ||
-            tag is not { Length: > 1 } || !tag.StartsWith('v') ||
-            !Version.TryParse(tag[1..], out var version) || tag != $"v{version}")
-            throw new InvalidDataException("GitHub meldet keine reguläre WG-Client-Version.");
-
-        var file = $"WGClient-Standalone-Setup-{version}.exe";
-        var installer = new Uri($"{InstallerDownloads}{tag}/{file}");
-        foreach (var asset in release.GetProperty("assets").EnumerateArray())
+        try
         {
-            if (asset.GetProperty("name").GetString() == file && asset.GetProperty("state").GetString() == "uploaded" &&
-                asset.GetProperty("browser_download_url").GetString() == installer.AbsoluteUri)
-                return new StandaloneRelease(version, installer);
+            using var document = JsonDocument.Parse(json);
+            var release = document.RootElement;
+            if (release.ValueKind != JsonValueKind.Object ||
+                !release.TryGetProperty("tag_name", out var tagProp) ||
+                !release.TryGetProperty("draft", out var draftProp) ||
+                !release.TryGetProperty("prerelease", out var preProp) ||
+                !release.TryGetProperty("assets", out var assetsProp) ||
+                assetsProp.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("GitHub hat unerwartete Release-Daten geliefert.");
+
+            var tag = tagProp.GetString();
+            if (draftProp.GetBoolean() || preProp.GetBoolean() ||
+                tag is not { Length: > 1 } || !tag.StartsWith('v') ||
+                !Version.TryParse(tag[1..], out var version) || tag != $"v{version}")
+                throw new InvalidDataException("GitHub meldet keine reguläre WG-Client-Version.");
+
+            var file = $"WGClient-Standalone-Setup-{version}.exe";
+            var installer = new Uri($"{InstallerDownloads}{tag}/{file}");
+            foreach (var asset in assetsProp.EnumerateArray())
+            {
+                if (asset.ValueKind == JsonValueKind.Object &&
+                    asset.TryGetProperty("name", out var nameProp) && nameProp.GetString() == file &&
+                    asset.TryGetProperty("state", out var stateProp) && stateProp.GetString() == "uploaded" &&
+                    asset.TryGetProperty("browser_download_url", out var urlProp) && urlProp.GetString() == installer.AbsoluteUri)
+                    return new StandaloneRelease(version, installer);
+            }
+            throw new InvalidDataException("Für die neueste Version gibt es keinen passenden Standalone-Installer.");
         }
-        throw new InvalidDataException("Für die neueste Version gibt es keinen passenden Standalone-Installer.");
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            throw new InvalidDataException("GitHub hat ungültige Release-Daten geliefert.", ex);
+        }
     }
 
     const int KilledByInstaller = unchecked((int)0xC000026B);
 
+    static readonly TimeSpan OfficialUpdaterTimeout = TimeSpan.FromMinutes(5);
+
     /// <returns>true, wenn der Updater durch das WireGuard-MSI beendet wurde (Installation läuft ggf. noch).</returns>
-    public static async Task<bool> RunOfficialUpdaterAsync()
+    public static async Task<bool> RunOfficialUpdaterAsync(CancellationToken token = default)
     {
         if (!await OfficialUpdater.WaitAsync(0).ConfigureAwait(false))
             throw new InvalidOperationException("Der WireGuard-Updater läuft bereits.");
@@ -123,7 +142,16 @@ internal static class WireGuardUpdates
             var start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(exe)! };
             start.ArgumentList.Add("/update");
             using var process = Process.Start(start) ?? throw new InvalidOperationException("WireGuard-Updater konnte nicht gestartet werden.");
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutCts.CancelAfter(OfficialUpdaterTimeout);
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw new TimeoutException("Der WireGuard-Updater reagiert seit über 5 Minuten nicht.");
+            }
             // Das WireGuard-MSI beendet beim Installieren alle wireguard.exe aus dem Programmordner – auch diesen
             // Updater (KillWireGuardProcesses, Code STATUS_DLL_INIT_FAILED_LOGOFF). Ob das Update gelang, zeigt die Version.
             if (process.ExitCode is not (0 or KilledByInstaller))

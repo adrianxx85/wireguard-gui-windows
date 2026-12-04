@@ -138,19 +138,8 @@ public sealed class TunnelVm : ObservableObject
     public string PeerCountText => $"{(Original is not null ? Original.Peers.Count() : _snapshotPeerCount)} Peer(s)";
     public bool UsesManualRoutes => Original is not null ? ConfigBuilder.UsesManualRoutes(Original) : _snapshotUsesManualRoutes;
 
-    public string RoutingSummary
-    {
-        get
-        {
-            if (Original is null) return _snapshotRoutingSummary ?? "—";
-            if (UsesManualRoutes) return "Manuelle Routen (Table = off)";
-            var summary = Saved.Mode == RouteMode.Split
-                ? "Split-Tunnel: " + (string.IsNullOrWhiteSpace(Saved.SplitAllowedIps) ? "—" : Saved.SplitAllowedIps)
-                : "Gesamter Traffic" + (Saved.AllowLan ? " · LAN erreichbar" : "")
-                  + (Saved.IncludeIPv6 ? " · inkl. IPv6" : "");
-            return ConfigBuilder.HasKillSwitch(ConfigBuilder.Build(Original, Saved)) ? summary + " · Kill-Switch" : summary;
-        }
-    }
+    public string RoutingSummary =>
+        Original is null ? _snapshotRoutingSummary ?? "—" : ConfigBuilder.DescribeRouting(Original, Saved);
 
     void RaiseStatus() => OnPropertyChanged(
         nameof(IsActive), nameof(CanToggle), nameof(CanRemove), nameof(CanSave), nameof(StateText), nameof(StateBrush),
@@ -279,11 +268,12 @@ public sealed class TunnelVm : ObservableObject
         {
             if (!int.TryParse(KeepaliveText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var k) || k is < 0 or > 65535)
             { error = "Keepalive muss zwischen 0 und 65535 Sekunden liegen."; return false; }
-            keepalive = k;
+            keepalive = k > 0 ? k : null;
         }
 
         var ep = Endpoint.Trim();
-        if (ep.Length > 0 && !WgValidation.IsEndpoint(ep))
+        var savedEndpoint = Saved.Endpoint.Trim();
+        if (ep.Length > 0 && !string.Equals(ep, savedEndpoint, StringComparison.OrdinalIgnoreCase) && !WgValidation.IsEndpoint(ep))
         { error = "Endpoint muss das Format host:port haben (IPv6 als [Adresse]:port)."; return false; }
 
         var splitRoutes = ConfigBuilder.SplitList(SplitAllowedIps);

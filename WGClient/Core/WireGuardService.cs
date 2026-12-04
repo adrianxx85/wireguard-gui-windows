@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using Microsoft.Win32;
 
@@ -90,6 +91,7 @@ public static class WireGuardService
                 await Task.Run(() => EmbeddedTunnel.Install(tunnel, TunnelStore.ActivePath(tunnel), autostart));
             else
             {
+                ServiceFiles.Verify(WireGuardExe, WgExe);
                 var (code, output) = await RunAsync(WireGuardExe, "/installtunnelservice", TunnelStore.ActivePath(tunnel));
                 if (code != 0)
                     throw new InvalidOperationException($"wireguard.exe hat den Tunnel nicht gestartet (Code {code}). {output}".Trim());
@@ -157,6 +159,7 @@ public static class WireGuardService
     {
         if (Embedded) return await Task.Run(() => EmbeddedTunnel.GetStats(tunnel));
         if (!OfficialInstalled) return null;
+        ServiceFiles.Verify(WireGuardExe, WgExe);
         var (code, output) = await RunAsync(WgExe, "show", tunnel, "dump");
         if (code != 0) return null;
 
@@ -168,9 +171,9 @@ public static class WireGuardService
             var f = line.Split('\t');
             if (f.Length < 8) continue;
             if (endpoint is null && f[2] != "(none)") endpoint = f[2];
-            if (long.TryParse(f[4], out var h)) handshake = Math.Max(handshake, h);
-            if (long.TryParse(f[5], out var r)) rx += r;
-            if (long.TryParse(f[6], out var t)) tx += t;
+            if (long.TryParse(f[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var h)) handshake = Math.Max(handshake, h);
+            if (long.TryParse(f[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var r)) rx += r;
+            if (long.TryParse(f[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out var t)) tx += t;
         }
         return new TunnelStats(handshake > 0 ? DateTimeOffset.FromUnixTimeSeconds(handshake) : null, rx, tx, endpoint);
     }
@@ -185,8 +188,10 @@ public static class WireGuardService
             lines.AddRange(await Task.Run(EmbeddedTunnel.ReadLog));
         if (backend != ServiceBackend.Embedded && File.Exists(WireGuardExe))
         {
-            var (_, output) = await RunAsync(WireGuardExe, "/dumplog");
-            lines.AddRange(output.Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries));
+            ServiceFiles.Verify(WireGuardExe);
+            var (code, output) = await RunAsync(WireGuardExe, "/dumplog");
+            if (code == 0)
+                lines.AddRange(output.Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries));
         }
         // Beide Quellen sind in sich chronologisch und nutzen dasselbe Zeitformat (Mikrosekunden).
         // Stabil nur nach dem Zeitstempel sortieren, damit Zeilen derselben Zeit ihre Reihenfolge behalten.
@@ -229,14 +234,11 @@ public static class WireGuardService
         }
     }
 
-    static Task<(int ExitCode, string Output)> RunAsync(string exe, params string[] args) => RunCoreAsync(exe, args, null);
-
-    static async Task<(int ExitCode, string Output)> RunCoreAsync(string exe, string[] args, string? input)
+    static async Task<(int ExitCode, string Output)> RunAsync(string exe, params string[] args)
     {
         var psi = new ProcessStartInfo(exe)
         {
             UseShellExecute = false,
-            RedirectStandardInput = input is not null,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
@@ -246,11 +248,6 @@ public static class WireGuardService
         foreach (var a in args) psi.ArgumentList.Add(a);
 
         using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} konnte nicht gestartet werden.");
-        if (input is not null)
-        {
-            await p.StandardInput.WriteAsync(input);
-            p.StandardInput.Close();
-        }
         var stdout = p.StandardOutput.ReadToEndAsync();
         var stderr = p.StandardError.ReadToEndAsync();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -261,6 +258,8 @@ public static class WireGuardService
         catch (OperationCanceledException)
         {
             try { p.Kill(true); } catch { /* ignorieren */ }
+            _ = stdout.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            _ = stderr.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             throw new TimeoutException($"{Path.GetFileName(exe)} reagiert nicht.");
         }
         return (p.ExitCode, ((await stdout) + (await stderr)).Trim());

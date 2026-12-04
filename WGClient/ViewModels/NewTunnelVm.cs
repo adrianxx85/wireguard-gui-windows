@@ -282,7 +282,13 @@ public sealed class NewTunnelVm : ObservableObject
     /// <summary>VPN-Netz und Adresse der Gegenstelle aus der Adresse dieses Geräts ableiten (Konvention: /24, Gegenstelle .1).</summary>
     void ApplyPeerDefaults()
     {
-        if (DeviceAddresses().FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork) is not { } ip) return;
+        if (DeviceAddresses().FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork) is not { } ip)
+        {
+            if (VpnSubnet == _autoVpnSubnet) VpnSubnet = "";
+            if (PeerAddress == _autoPeerAddress) PeerAddress = "";
+            _autoVpnSubnet = _autoPeerAddress = "";
+            return;
+        }
         var subnet = Cidr.NetworkV4(ip, 24);
         if (VpnSubnet.Trim().Length == 0 || VpnSubnet == _autoVpnSubnet) VpnSubnet = subnet;
         _autoVpnSubnet = subnet;
@@ -293,7 +299,7 @@ public sealed class NewTunnelVm : ObservableObject
     }
 
     IEnumerable<IPAddress> DeviceAddresses() => ConfigBuilder.SplitList(Address)
-        .Select(a => IPAddress.TryParse(a.Split('/')[0], out var ip) ? ip : null).OfType<IPAddress>();
+        .Select(a => Cidr.TryParseIp(a.Split('/')[0], out var ip) ? ip : null).OfType<IPAddress>();
 
     // ---------- Prüfung ----------
 
@@ -389,7 +395,7 @@ public sealed class NewTunnelVm : ObservableObject
     {
         ip = IPAddress.None;
         var parts = address.Split('/');
-        if (parts.Length > 2 || parts[0].Contains('%') || !IPAddress.TryParse(parts[0], out var parsed)) return false;
+        if (parts.Length > 2 || !Cidr.TryParseIp(parts[0], out var parsed)) return false;
         if (parts.Length == 2 && parts[1] != (parsed.AddressFamily == AddressFamily.InterNetwork ? "32" : "128")) return false;
         ip = parsed;
         return true;

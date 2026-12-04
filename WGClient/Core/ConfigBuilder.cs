@@ -21,6 +21,16 @@ public static class ConfigBuilder
         SplitList(cfg.Peers.Single().Get("AllowedIPs")).Any(route =>
             IPNetwork.TryParse(route, out var network) && network.PrefixLength == 0);
 
+    public static string DescribeRouting(WgConfig original, TunnelOptions options, WgConfig? effective = null)
+    {
+        if (UsesManualRoutes(original)) return "Manuelle Routen (Table = off)";
+        var summary = options.Mode == RouteMode.Split
+            ? "Split-Tunnel: " + (string.IsNullOrWhiteSpace(options.SplitAllowedIps) ? "—" : options.SplitAllowedIps)
+            : "Gesamter Traffic" + (options.AllowLan ? " · LAN erreichbar" : "")
+              + (options.IncludeIPv6 ? " · inkl. IPv6" : "");
+        return HasKillSwitch(effective ?? Build(original, options)) ? summary + " · Kill-Switch" : summary;
+    }
+
     public static WgConfig Build(WgConfig original, TunnelOptions o)
     {
         var cfg = original.Clone();
