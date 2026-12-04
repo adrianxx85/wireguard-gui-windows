@@ -312,6 +312,13 @@ internal static class ManagerService
         return result;
     }
 
+    /// <summary>Verbindet ohne Pipe (erhöhter Prozess, Manager-Dienst nicht erreichbar).</summary>
+    internal static async Task<bool> ConnectLocalAsync(string name) =>
+        (await ConnectTunnelAsync(name).ConfigureAwait(false)).Running ?? false;
+
+    /// <summary>Trennt ohne Pipe (erhöhter Prozess, Manager-Dienst nicht erreichbar).</summary>
+    internal static Task DisconnectLocalAsync(string name) => DisconnectTunnelAsync(name);
+
     static async Task<ManagerResponse> ConnectTunnelAsync(string? requestedName)
     {
         var store = CreateStore();

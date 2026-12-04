@@ -40,6 +40,10 @@ public static class Program
         if (args.Length == 2 && args[0] == Core.EmbeddedTunnel.ServiceSwitch)
             return Core.EmbeddedTunnel.IsAvailable ? Core.EmbeddedTunnel.RunService(args[1]) : 3;
 
+        // Desktop-Verknüpfung: Tunnel verbinden/trennen/umschalten, ohne das Hauptfenster zu öffnen.
+        if (Core.TunnelCommand.TryParse(args, out var action, out var tunnelName))
+            return TunnelCommandRunner.Run(action, tunnelName);
+
         var app = new App();
         app.InitializeComponent();
         return app.Run();

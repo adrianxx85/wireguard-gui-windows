@@ -16,6 +16,7 @@
 - **Import** von WireGuard-Konfigurationen per Button, Drag & Drop oder „Öffnen mit“
 - **Neuen Tunnel erstellen** per Assistent für Internet-VPN, Point-to-Site oder Point-to-Point. Der Assistent schlägt bei Verfügbarkeit eine freie private IPv4-Adresse vor und erzeugt das Schlüsselpaar. `[Peer]`-Blöcke lassen sich für die gewählte Gegenstelle kopieren, mit Schutz vor Windows-Zwischenablageverlauf und Synchronisierung.
 - **Verbinden/Trennen** mit Live-Status: Handshake, empfangene/gesendete Daten, Endpoint
+- **Desktop-Verknüpfungen** pro Tunnel zum Verbinden, Trennen oder Umschalten per Doppelklick – ohne Hauptfenster (auch per Kommandozeile: `WGClient.exe /connect|/disconnect|/toggle "Name"`)
 - **Optionen ohne Datei-Bearbeitung**
   - DNS-Server festlegen und bei Änderungen fehlende Tunnelrouten ergänzen
   - Gesamten Traffic durch den Tunnel **oder** Split-Tunnel für bestimmte Netze

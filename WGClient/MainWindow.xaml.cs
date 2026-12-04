@@ -234,6 +234,18 @@ public partial class MainWindow : Window
         catch (Exception ex) { ShowError("Server-Block konnte nicht erstellt werden", ex); }
     }
 
+    void CreateShortcut_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.Selected is not { } t || sender is not FrameworkElement { Tag: string tag }
+            || !Enum.TryParse<Core.TunnelAction>(tag, out var action)) return;
+        try
+        {
+            var path = Core.DesktopShortcut.Create(t.Name, action);
+            _vm.StatusMessage = $"Verknüpfung „{Path.GetFileNameWithoutExtension(path)}“ auf dem Desktop erstellt.";
+        }
+        catch (Exception ex) { ShowError("Verknüpfung konnte nicht erstellt werden", ex); }
+    }
+
     async void RefreshLog_Click(object sender, RoutedEventArgs e)
     {
         try

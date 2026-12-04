@@ -380,5 +380,101 @@ Run("ManagerClient and ManagerService Named Pipe IPC round-trip", () =>
     }
 });
 
+Run("TunnelCommand.TryParse shortcut arguments", () =>
+{
+    Assert(TunnelCommand.TryParse(["/connect", "home"], out var a, out var n), "connect parsed");
+    AssertEqual(TunnelAction.Connect, a, "connect action");
+    AssertEqual("home", n, "connect name");
+    Assert(TunnelCommand.TryParse(["/DISCONNECT", " office "], out a, out n), "disconnect case-insensitive");
+    AssertEqual(TunnelAction.Disconnect, a, "disconnect action");
+    AssertEqual("office", n, "trimmed name");
+    Assert(TunnelCommand.TryParse(["/toggle", "home"], out a, out _), "toggle parsed");
+    AssertEqual(TunnelAction.Toggle, a, "toggle action");
+
+    Assert(!TunnelCommand.TryParse(["/connect"], out _, out _), "missing name");
+    Assert(!TunnelCommand.TryParse(["/connect", " "], out _, out _), "blank name");
+    Assert(!TunnelCommand.TryParse(["/connect", "a\"b"], out _, out _), "quote in name");
+    Assert(!TunnelCommand.TryParse(["/manager", "home"], out _, out _), "other switch");
+    Assert(!TunnelCommand.TryParse(["C:\\x\\home.conf"], out _, out _), "conf import untouched");
+
+    AssertEqual("/toggle \"home\"", DesktopShortcut.Arguments("home", TunnelAction.Toggle), "shortcut arguments");
+    AssertEqual("WG home verbinden.lnk", DesktopShortcut.FileName("home", TunnelAction.Connect), "shortcut file name");
+});
+
+Run("TunnelCommand.ExecuteAsync connect/disconnect/toggle decisions", () =>
+{
+    var fake = new FakeTunnelControl();
+    string Exec(TunnelAction action, string name) => TunnelCommand.ExecuteAsync(action, name, fake).GetAwaiter().GetResult();
+
+    fake.States["Home"] = TunnelState.Disconnected;
+    Exec(TunnelAction.Connect, "home");
+    AssertEqual("+Home", fake.Calls.Single(), "connect uses stored name casing");
+    AssertEqual(TunnelState.Running, fake.States["Home"], "connected");
+
+    fake.Calls.Clear();
+    var msg = Exec(TunnelAction.Connect, "Home");
+    Assert(fake.Calls.Count == 0 && msg.Contains("bereits"), "running tunnel is not restarted");
+
+    Exec(TunnelAction.Toggle, "Home");
+    AssertEqual("-Home", fake.Calls.Single(), "toggle disconnects running tunnel");
+    fake.Calls.Clear();
+    Exec(TunnelAction.Toggle, "Home");
+    AssertEqual("+Home", fake.Calls.Single(), "toggle connects stopped tunnel");
+
+    fake.Calls.Clear();
+    fake.States["Home"] = TunnelState.Starting;
+    Exec(TunnelAction.Toggle, "Home");
+    AssertEqual("-Home", fake.Calls.Single(), "toggle disconnects starting tunnel");
+
+    fake.Calls.Clear();
+    msg = Exec(TunnelAction.Disconnect, "Home");
+    Assert(fake.Calls.Count == 0 && msg.Contains("nicht verbunden"), "disconnect on stopped tunnel is a no-op");
+
+    var unknownFailed = false;
+    try { Exec(TunnelAction.Connect, "missing"); }
+    catch (InvalidOperationException) { unknownFailed = true; }
+    Assert(unknownFailed, "unknown tunnel rejected");
+});
+
+Run("DesktopShortcut.Create writes a shell link", () =>
+{
+    var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "WGClientTest_" + Guid.NewGuid().ToString("N"));
+    System.IO.Directory.CreateDirectory(dir);
+    try
+    {
+        var path = DesktopShortcut.Create("home", TunnelAction.Toggle, dir);
+        AssertEqual(System.IO.Path.Combine(dir, "WG home umschalten.lnk"), path, "path");
+        var bytes = System.IO.File.ReadAllBytes(path);
+        Assert(bytes.Length > 76 && bytes[0] == 0x4C && bytes[1] == 0, "shell link header");
+        var unicode = Encoding.Unicode.GetString(bytes) + Encoding.Unicode.GetString(bytes, 1, bytes.Length - 1);
+        Assert(unicode.Contains("/toggle \"home\""), "arguments stored");
+        DesktopShortcut.Create("home", TunnelAction.Toggle, dir); // vorhandene Verknüpfung wird ersetzt
+    }
+    finally { System.IO.Directory.Delete(dir, recursive: true); }
+});
+
 Console.WriteLine($"Tests: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
+
+sealed class FakeTunnelControl : ITunnelControl
+{
+    public Dictionary<string, TunnelState> States { get; } = new(StringComparer.Ordinal);
+    public List<string> Calls { get; } = [];
+
+    public Task<IReadOnlyList<(string Name, TunnelState State)>> GetStatesAsync() =>
+        Task.FromResult<IReadOnlyList<(string Name, TunnelState State)>>(States.Select(kv => (kv.Key, kv.Value)).ToList());
+
+    public Task<bool> ConnectAsync(string name)
+    {
+        Calls.Add("+" + name);
+        States[name] = TunnelState.Running;
+        return Task.FromResult(true);
+    }
+
+    public Task DisconnectAsync(string name)
+    {
+        Calls.Add("-" + name);
+        States[name] = TunnelState.Disconnected;
+        return Task.CompletedTask;
+    }
+}

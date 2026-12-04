@@ -7,8 +7,8 @@ namespace WGClient;
 /// <summary>Tray-Icon (WinForms NotifyIcon) mit grünem/grauem Status.</summary>
 public sealed class TrayIcon : IDisposable
 {
-    static readonly Drawing.Color OnColor = Drawing.Color.FromArgb(46, 204, 113);
-    static readonly Drawing.Color OffColor = Drawing.Color.FromArgb(110, 118, 134);
+    internal static readonly Drawing.Color OnColor = Drawing.Color.FromArgb(46, 204, 113);
+    internal static readonly Drawing.Color OffColor = Drawing.Color.FromArgb(110, 118, 134);
 
     readonly Forms.NotifyIcon _icon;
     readonly Forms.ContextMenuStrip _menu;
@@ -51,7 +51,7 @@ public sealed class TrayIcon : IDisposable
         _off.Dispose();
     }
 
-    static Drawing.Icon CreateIcon(Drawing.Color color)
+    internal static Drawing.Icon CreateIcon(Drawing.Color color)
     {
         using var bmp = new Drawing.Bitmap(32, 32);
         using (var g = Drawing.Graphics.FromImage(bmp))

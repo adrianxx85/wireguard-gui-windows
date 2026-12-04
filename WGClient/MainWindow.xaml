@@ -193,6 +193,21 @@
                                             <TextBlock Text="{Binding RoutingSummary}" Style="{StaticResource CardValue}" TextWrapping="Wrap" TextTrimming="None"/>
                                         </StackPanel>
                                     </Border>
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="Desktop-Verknüpfung" Style="{StaticResource Muted}"/>
+                                            <TextBlock TextWrapping="Wrap" Margin="0,4,0,10"
+                                                       Text="Legt eine Verknüpfung auf dem Desktop an, die diesen Tunnel per Doppelklick verbindet oder trennt – ohne dieses Fenster zu öffnen."/>
+                                            <WrapPanel>
+                                                <Button Content="Verbinden" Tag="Connect" Click="CreateShortcut_Click" Margin="0,0,8,0"
+                                                        ToolTip="Verknüpfung, die den Tunnel verbindet"/>
+                                                <Button Content="Trennen" Tag="Disconnect" Click="CreateShortcut_Click" Margin="0,0,8,0"
+                                                        ToolTip="Verknüpfung, die den Tunnel trennt"/>
+                                                <Button Content="Umschalten" Tag="Toggle" Click="CreateShortcut_Click"
+                                                        ToolTip="Verknüpfung, die den Tunnel verbindet, wenn er getrennt ist, und sonst trennt"/>
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
                                     <TextBlock Style="{StaticResource Muted}" Margin="2,8,0,0"
                                                Text="Tunnel laufen als Windows-Dienst und bleiben aktiv, auch wenn dieses Fenster geschlossen wird."/>
                                 </StackPanel>

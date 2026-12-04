@@ -66,6 +66,15 @@ Zwei Editionen:
 4. Zum Trennen auf "Trennen" klicken. WG Client wartet, bis Windows den
    Dienststopp bestätigt. Beim Entfernen werden die Profildateien danach gelöscht.
 
+Desktop-Verknüpfung (Verbinden/Trennen per Doppelklick)
+  Im Reiter "Übersicht" unter "Desktop-Verknüpfung" auf "Verbinden",
+  "Trennen" oder "Umschalten" klicken. Auf dem Desktop erscheint z. B.
+  "WG Büro verbinden". Ein Doppelklick führt die Aktion aus, ohne das
+  Fenster zu öffnen; das Ergebnis erscheint kurz als Benachrichtigung.
+  "Umschalten" verbindet einen getrennten Tunnel und trennt einen verbundenen.
+  Funktioniert auch als Standardbenutzer (über den Dienst "WG Client Manager").
+  Für Skripte: WGClient.exe /connect "Name", /disconnect "Name", /toggle "Name".
+
 Neuen Tunnel erstellen (ohne .conf-Datei)
   Der Assistent führt in vier Schritten zur fertigen Konfiguration:
   1. Wofür ist der Tunnel?
