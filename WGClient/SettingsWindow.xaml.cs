@@ -56,12 +56,13 @@ public partial class SettingsWindow : Window
         ShowAction(null);
         CheckButton.IsEnabled = false;
         UpdateStatus.Text = "Suche nach Updates …";
+        var token = _closing.Token;
         try
         {
             var installed = RefreshInstalledVersion();
             if (_standalone)
             {
-                var release = await WireGuardUpdates.CheckStandaloneAsync(_closing.Token);
+                var release = await WireGuardUpdates.CheckStandaloneAsync(token);
                 if (_closed) return;
                 var appVersion = typeof(App).Assembly.GetName().Version!;
                 if (WireGuardUpdates.IsNewer(release.Version, appVersion))
@@ -74,7 +75,7 @@ public partial class SettingsWindow : Window
             }
             else
             {
-                var latest = await WireGuardUpdates.CheckOfficialAsync(_closing.Token);
+                var latest = await WireGuardUpdates.CheckOfficialAsync(token);
                 if (_closed) return;
                 if (!File.Exists(WireGuardService.WireGuardExe))
                 {
@@ -117,6 +118,7 @@ public partial class SettingsWindow : Window
         var officialUpdate = _officialUpdate;
         if ((download is null && officialUpdate is null) || !ConfirmUpdate()) return;
 
+        var token = _closing.Token;
         CheckButton.IsEnabled = UpdateButton.IsEnabled = false;
         try
         {
@@ -130,13 +132,13 @@ public partial class SettingsWindow : Window
             }
 
             UpdateStatus.Text = "Der offizielle WireGuard-Updater läuft …";
-            var killedByInstaller = await WireGuardUpdates.RunOfficialUpdaterAsync(_closing.Token);
+            var killedByInstaller = await WireGuardUpdates.RunOfficialUpdaterAsync(token);
             if (_closed) return;
             var installed = RefreshInstalledVersion();
             if (killedByInstaller && (installed is null || WireGuardUpdates.IsNewer(officialUpdate!, installed)))
             {
                 UpdateStatus.Text = "WireGuard-Installation wird abgeschlossen …";
-                installed = await WireGuardUpdates.WaitForOfficialVersionAsync(officialUpdate!, TimeSpan.FromSeconds(60), _closing.Token);
+                installed = await WireGuardUpdates.WaitForOfficialVersionAsync(officialUpdate!, TimeSpan.FromSeconds(60), token);
                 if (_closed) return;
                 installed = RefreshInstalledVersion() ?? installed;
             }

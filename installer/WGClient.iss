@@ -123,7 +123,7 @@ begin
   SetEnvironmentVariable('WG_VERIFY_SIGNER', ExpectedSigner);
   try
     Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$s = Get-AuthenticodeSignature -LiteralPath $env:WG_VERIFY_FILE; if ($s.Status -eq ''Valid'' -and $s.SignerCertificate -and (($s.SignerCertificate.Subject -split '',\s*'') -ccontains (''O='' + $env:WG_VERIFY_SIGNER))) { exit 0 } else { exit 1 }"',
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$s = Get-AuthenticodeSignature -LiteralPath $env:WG_VERIFY_FILE; if ($s.Status -eq ''Valid'' -and $s.SignerCertificate -and (($s.SignerCertificate.SubjectName.Format($true) -split ''\r?\n'') -ccontains (''O='' + $env:WG_VERIFY_SIGNER))) { exit 0 } else { exit 1 }"',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
   finally
     SetEnvironmentVariable('WG_VERIFY_FILE', '');
@@ -245,13 +245,37 @@ begin
     and (CompareText(ImagePath, QuoteServicePath(WireGuardExe) + ' /tunnelservice ' + QuoteServicePath(ConfigPath)) = 0);
 end;
 
+function PreviousInstallExe: String;
+var
+  Dir: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F3C2A51-6B7E-4D2A-9C1F-3E5B7A9D4C21}_is1', 'InstallLocation', Dir) and (Dir <> '') then
+    Result := AddBackslash(Dir) + '{#MyAppExe}';
+end;
+
+function MatchesEmbeddedImage(const ImagePath, ExePath, ConfigPath: String): Boolean;
+begin
+  Result := (ExePath <> '') and (CompareText(ImagePath, '"' + ExePath + '" /service "' + ConfigPath + '"') = 0);
+end;
+
 // Eigener Tunnel-Dienst (Standalone-Edition): "<app>\WGClient.exe" /service "<conf>" – siehe EmbeddedTunnel.cs
+function IsCurrentEmbeddedTunnel(const Name, ConfigPath: String): Boolean;
+var
+  ImagePath: String;
+begin
+  Result := RegQueryStringValue(HKLM, ServiceKey(Name), 'ImagePath', ImagePath)
+    and MatchesEmbeddedImage(ImagePath, ExpandConstant('{app}\{#MyAppExe}'), ConfigPath);
+end;
+
+// Erkennt eigene Tunnel-Dienste im aktuellen oder vorherigen Installationsordner (z. B. nach Pfadwechsel).
 function IsEmbeddedTunnel(const Name, ConfigPath: String): Boolean;
 var
   ImagePath: String;
 begin
   Result := RegQueryStringValue(HKLM, ServiceKey(Name), 'ImagePath', ImagePath)
-    and (CompareText(ImagePath, '"' + ExpandConstant('{app}\{#MyAppExe}') + '" /service "' + ConfigPath + '"') = 0);
+    and (MatchesEmbeddedImage(ImagePath, ExpandConstant('{app}\{#MyAppExe}'), ConfigPath)
+      or MatchesEmbeddedImage(ImagePath, PreviousInstallExe, ConfigPath));
 end;
 
 const
@@ -532,8 +556,10 @@ begin
         if EmbeddedTunnels.IndexOf(Name) < 0 then EmbeddedTunnels.Add(Name);
         State := TunnelState(Name);
         { Vor dem Stoppen merken: Läuft das Stoppen in den Timeout, muss der Tunnel beim Abbruch trotzdem
-          wieder starten (StartTunnel wartet ein noch laufendes StopPending ab). }
-        if (State >= StartPending) and (State <> StopPending) and (RestartTunnels.IndexOf(Name) < 0) then
+          wieder starten (StartTunnel wartet ein noch laufendes StopPending ab). Nur Dienste aus dem
+          geprüften Zielordner neu starten; Dienste aus einem früheren Pfad werden beim Zielwechsel nicht neu gestartet. }
+        if IsCurrentEmbeddedTunnel(Name, ActiveDir + FindRec.Name) and
+           (State >= StartPending) and (State <> StopPending) and (RestartTunnels.IndexOf(Name) < 0) then
           RestartTunnels.Add(Name);
         if not StopTunnel(Name) then
         begin
@@ -593,10 +619,14 @@ begin
   DataDir := ExpandConstant('{commonappdata}\WGClient');
   if CurUninstallStep = usUninstall then
   begin
-    ManagerRemoved := StopServiceByName(ManagerServiceName) and DeleteServiceByName(ManagerServiceName);
-    AllTunnelsStopped := StopAppTunnels and ManagerRemoved;
+    // Erst alle Tunnel-Dienste stoppen/entfernen, dann den Manager-Dienst: so bleibt bei einem Abbruch nichts halb entfernt.
+    AllTunnelsStopped := StopAppTunnels;
     if not AllTunnelsStopped then
-      RaiseException('Mindestens ein WG-Client-Dienst konnte nicht gestoppt und entfernt werden.');
+      RaiseException('Mindestens ein WG-Client-Tunnel-Dienst konnte nicht gestoppt und entfernt werden.');
+    ManagerRemoved := StopServiceByName(ManagerServiceName) and DeleteServiceByName(ManagerServiceName);
+    AllTunnelsStopped := AllTunnelsStopped and ManagerRemoved;
+    if not AllTunnelsStopped then
+      RaiseException('Der Dienst "WG Client Manager" konnte nicht gestoppt und entfernt werden.');
   end;
 
   if (CurUninstallStep = usPostUninstall) and AllTunnelsStopped and DirExists(DataDir) and not UninstallSilent then

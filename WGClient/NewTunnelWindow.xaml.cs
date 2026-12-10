@@ -67,7 +67,7 @@ public partial class NewTunnelWindow : Window
 
     // Der öffentliche Schlüssel ist nicht geheim: normale Zwischenablage (inkl. Verlauf/Synchronisierung zum Weitergeben).
     void CopyPublicKey_Click(object sender, RoutedEventArgs e) =>
-        Copy(() => Clipboard.SetDataObject(_vm.PublicKey, copy: true), "Öffentlicher Schlüssel");
+        Copy(() => PrivateClipboard.SetPublicText(_vm.PublicKey), "Öffentlicher Schlüssel");
 
     void CopySnippet_Click(object sender, RoutedEventArgs e) =>
         Copy(() => PrivateClipboard.SetText(_vm.ServerSnippetForCopy()), "[Peer]-Block");

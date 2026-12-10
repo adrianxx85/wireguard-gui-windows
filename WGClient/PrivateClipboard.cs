@@ -7,13 +7,18 @@ internal static class PrivateClipboard
 {
     const int ClipbrdECantOpen = unchecked((int)0x800401D0);
 
-    public static void SetText(string text)
+    public static void SetText(string text) => SetDataObjectWithRetry(CreateData(text));
+
+    /// <summary>Kopiert nicht-geheime Texte (z. B. öffentliche Schlüssel) inkl. Wiederholung bei gesperrter Zwischenablage.</summary>
+    public static void SetPublicText(string text) => SetDataObjectWithRetry(text);
+
+    static void SetDataObjectWithRetry(object data)
     {
         for (var attempt = 0; ; attempt++)
         {
             try
             {
-                Clipboard.SetDataObject(CreateData(text), copy: true);
+                Clipboard.SetDataObject(data, copy: true);
                 return;
             }
             catch (COMException ex) when (ex.HResult == ClipbrdECantOpen && attempt < 3)

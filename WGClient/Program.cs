@@ -38,7 +38,10 @@ public static class Program
 
         // Standalone-Edition: Windows startet WGClient.exe als Tunnel-Dienst ("/service <conf>") – ohne Oberfläche.
         if (args.Length == 2 && args[0] == Core.EmbeddedTunnel.ServiceSwitch)
-            return Core.EmbeddedTunnel.IsAvailable ? Core.EmbeddedTunnel.RunService(args[1]) : 3;
+        {
+            try { return Core.EmbeddedTunnel.IsAvailable ? Core.EmbeddedTunnel.RunService(args[1]) : 3; }
+            catch (Exception) { return 2; }
+        }
 
         // Desktop-Verknüpfung: Tunnel verbinden/trennen/umschalten, ohne das Hauptfenster zu öffnen.
         if (Core.TunnelCommand.TryParse(args, out var action, out var tunnelName))

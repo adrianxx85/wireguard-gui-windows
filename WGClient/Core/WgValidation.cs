@@ -27,7 +27,15 @@ public static class WgValidation
 
         var host = ep[..colon];
         if (!host.StartsWith('['))
-            return !host.Contains(':') && Uri.CheckHostName(host) is UriHostNameType.Dns or UriHostNameType.IPv4;
+        {
+            if (host.Contains(':')) return false;
+            return Uri.CheckHostName(host) switch
+            {
+                UriHostNameType.IPv4 => Cidr.TryParseIp(host, out var v4) && v4.AddressFamily == AddressFamily.InterNetwork,
+                UriHostNameType.Dns => !host.All(c => char.IsAsciiDigit(c) || c == '.'),
+                _ => false,
+            };
+        }
         if (!host.EndsWith(']')) return false;
         var literal = host.AsSpan(1, host.Length - 2);
         var scope = literal.IndexOf('%');

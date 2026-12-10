@@ -216,6 +216,10 @@ Run("WgValidation.IsEndpoint", () =>
     Assert(!WgValidation.IsEndpoint("vpn.example.com:70000"), "port > 65535");
     Assert(!WgValidation.IsEndpoint("vpn.example.com"), "missing port");
     Assert(!WgValidation.IsEndpoint("vpn.example.com:51820\nPostUp=x"), "newline rejected");
+    Assert(!WgValidation.IsEndpoint("10:51820"), "shortened single-int IPv4 rejected");
+    Assert(!WgValidation.IsEndpoint("192.168.1:51820"), "shortened 3-octet IPv4 rejected");
+    Assert(!WgValidation.IsEndpoint("010.0.0.1:51820"), "octal IPv4 rejected");
+    Assert(!WgValidation.IsEndpoint("1.2.3.4.5:51820"), "all-numeric non-IPv4 rejected");
 });
 
 Run("EmbeddedTunnel.ParseStats valid and overflow protection", () =>
@@ -337,7 +341,7 @@ Run("ManagerClient and ManagerService Named Pipe IPC round-trip", () =>
     var pipeName = "WGClientTest_" + Guid.NewGuid().ToString("N");
     using var cts = new CancellationTokenSource();
     var connected = false;
-    var serverTask = ManagerService.RunPipeServerAsync(pipeName, security: null, req =>
+    var serverTask = ManagerService.RunPipeServerAsync(pipeName, security: null, (req, _) =>
     {
         switch (req.Command)
         {
@@ -426,6 +430,11 @@ Run("TunnelCommand.ExecuteAsync connect/disconnect/toggle decisions", () =>
 
     fake.Calls.Clear();
     fake.States["Home"] = TunnelState.Starting;
+    msg = Exec(TunnelAction.Connect, "Home");
+    Assert(fake.Calls.Count == 0 && msg.Contains("verbindet bereits"), "connect on starting tunnel does not restart it");
+
+    fake.Calls.Clear();
+    fake.States["Home"] = TunnelState.Starting;
     Exec(TunnelAction.Toggle, "Home");
     AssertEqual("-Home", fake.Calls.Single(), "toggle disconnects starting tunnel");
 
@@ -494,7 +503,7 @@ Run("ManagerClient verifies pipe owner SID and RunPipeServerAsync enforces First
     var pipeName = "WGClientSecTest_" + Guid.NewGuid().ToString("N");
     using var cts = new CancellationTokenSource();
     var serverTask = ManagerService.RunPipeServerAsync(pipeName, security: null,
-        _ => Task.FromResult(new ManagerResponse(true)), cts.Token);
+        (_, _) => Task.FromResult(new ManagerResponse(true)), cts.Token);
     try
     {
         // Eigener Benutzer als erwarteter Besitzer passt; LocalSystem muss bei diesem Test-Server fehlschlagen.
@@ -511,7 +520,7 @@ Run("ManagerClient verifies pipe owner SID and RunPipeServerAsync enforces First
         {
             using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             ManagerService.RunPipeServerAsync(pipeName, security: null,
-                _ => Task.FromResult(new ManagerResponse(true)), cts2.Token).GetAwaiter().GetResult();
+                (_, _) => Task.FromResult(new ManagerResponse(true)), cts2.Token).GetAwaiter().GetResult();
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { squatFailed = true; }
         Assert(squatFailed, "second FirstPipeInstance server rejected");
@@ -617,6 +626,159 @@ Run("TunnelVm normalizes Keepalive 0 to null", () =>
     vm.KeepaliveText = "0";
     Assert(vm.TryGetOptions(out var opts, out _), "keepalive 0 valid");
     Assert(opts.PersistentKeepalive is null, "keepalive 0 normalized to null");
+});
+
+Run("WgConfig.Parse preserves '#' in script directives and strips UTF-8 BOM", () =>
+{
+    const string scriptConfig = "\uFEFF[Interface]\n" +
+        "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" +
+        "Address = 10.8.0.2/32 # inline comment\n" +
+        "PostUp = powershell -Command \"# keep hash; Write-Host ok\"\n" +
+        "PreDown = cmd /c echo #not-a-comment\n\n" +
+        "[Peer]\n" +
+        "PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n" +
+        "AllowedIPs = 0.0.0.0/0 # comment\n";
+    var cfg = WgConfig.Parse(scriptConfig);
+    AssertEqual(0, cfg.Validate().Count, "config with BOM and script directives valid");
+    AssertEqual("10.8.0.2/32", cfg.Interface!.Get("Address"), "inline comment stripped for Address");
+    AssertEqual("powershell -Command \"# keep hash; Write-Host ok\"", cfg.Interface.Get("PostUp"), "hash preserved in PostUp");
+    AssertEqual("cmd /c echo #not-a-comment", cfg.Interface.Get("PreDown"), "hash preserved in PreDown");
+    AssertEqual("0.0.0.0/0", cfg.Peers.Single().Get("AllowedIPs"), "inline comment stripped for AllowedIPs");
+});
+
+Run("TunnelStore validates names, migrates legacy profiles and tracks fingerprint", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "WGClientStoreTest_" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var store = new TunnelStore(root, verifySecurity: false);
+        store.EnsureCreated();
+
+        foreach (var bad in new[] { "..\\evil", "a/b", "a:b", ".hidden", "trail.", "" })
+        {
+            var rejected = false;
+            try { store.ReadProfile(bad); }
+            catch (ArgumentException) { rejected = true; }
+            Assert(rejected, $"ReadProfile should reject {bad}");
+
+            rejected = false;
+            try { TunnelStore.ActivePath(bad); }
+            catch (ArgumentException) { rejected = true; }
+            Assert(rejected, $"ActivePath should reject {bad}");
+        }
+
+        // Legacy .conf + .json lesen und beim Speichern migrieren
+        var legacyConf = Path.Combine(root, "tunnels", "office.conf");
+        var legacyJson = Path.Combine(root, "tunnels", "office.json");
+        File.WriteAllText(legacyConf, SampleConfig);
+        File.WriteAllText(legacyJson, """{"Dns":"9.9.9.9","Mode":"FullTunnel"}""");
+
+        AssertEqual("office", store.ListNames().Single(), "legacy tunnel listed");
+        var fp1 = store.GetProfilesFingerprint();
+        var loaded = store.ReadProfile("office");
+        AssertEqual("9.9.9.9", loaded.Options!.Dns, "legacy options read");
+
+        var updatedOpts = TunnelOptions.FromConfig(WgConfig.Parse(SampleConfig));
+        updatedOpts.Dns = "1.1.1.1";
+        store.SaveProfile("office", SampleConfig, updatedOpts);
+        Assert(!File.Exists(legacyConf) && !File.Exists(legacyJson), "legacy files removed after migration");
+        var fp2 = store.GetProfilesFingerprint();
+        Assert(fp1 != fp2, "fingerprint changes on profile save");
+
+        var roundTrip = store.ReadProfile("office");
+        AssertEqual("1.1.1.1", roundTrip.Options!.Dns, "migrated profile round-trip");
+
+        store.WriteActive("office", SampleConfig);
+        Assert(File.Exists(Path.Combine(root, "active", "office.conf")), "active config written");
+        store.Delete("office");
+        AssertEqual(0, store.ListNames().Count(), "deleted tunnel removed from listing");
+        Assert(!File.Exists(Path.Combine(root, "active", "office.conf")), "active config deleted");
+    }
+    finally
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+    }
+});
+
+Run("ServiceFiles.Verify rejects user-writable directory", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "WGClientSecFilesTest_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var exe = Path.Combine(dir, "WGClient.exe");
+        File.WriteAllText(exe, "dummy");
+        var rejected = false;
+        try { ServiceFiles.Verify(exe); }
+        catch (IOException) { rejected = true; }
+        Assert(rejected, "user-writable temp folder must be rejected by ServiceFiles.Verify");
+    }
+    finally { Directory.Delete(dir, recursive: true); }
+});
+
+Run("ManagerService passes cancellation token to handler and ManagerClient propagates caller cancel", () =>
+{
+    var pipeName = "WGClientCancelTest_" + Guid.NewGuid().ToString("N");
+    using var serverCts = new CancellationTokenSource();
+    var handlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var handlerCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    var serverTask = ManagerService.RunPipeServerAsync(pipeName, security: null, async (_, token) =>
+    {
+        handlerStarted.TrySetResult();
+        try { await Task.Delay(Timeout.Infinite, token); }
+        catch (OperationCanceledException)
+        {
+            handlerCancelled.TrySetResult();
+            throw;
+        }
+        return new ManagerResponse(true);
+    }, serverCts.Token);
+
+    try
+    {
+        // Expliziter Abbruch durch den Client darf nicht in InvalidOperationException verpackt werden.
+        using var preCancelled = new CancellationTokenSource();
+        preCancelled.Cancel();
+        var gotCanceled = false;
+        try { ManagerClient.ListAsync("WGClientMissing_" + Guid.NewGuid().ToString("N"), preCancelled.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { gotCanceled = true; }
+        Assert(gotCanceled, "caller cancellation propagates OperationCanceledException");
+
+        // Server-Shutdown bricht laufenden Handler sauber ab, ohne zu hängen.
+        var inflight = ManagerClient.ListAsync(pipeName);
+        Assert(handlerStarted.Task.Wait(TimeSpan.FromSeconds(3)), "handler entered");
+        serverCts.Cancel();
+        Assert(handlerCancelled.Task.Wait(TimeSpan.FromSeconds(3)), "handler received server cancellation");
+        Assert(serverTask.Wait(TimeSpan.FromSeconds(3)), "server exited promptly");
+        try { inflight.GetAwaiter().GetResult(); } catch { /* erwarteter Abbruch durch Server-Shutdown */ }
+    }
+    finally
+    {
+        serverCts.Cancel();
+        serverTask.Wait(TimeSpan.FromSeconds(3));
+    }
+});
+
+Run("MainVm enforces administrator privileges for mutating actions", () =>
+{
+    var vm = new MainVm(isAdmin: false);
+    var cfg = WgConfig.Parse(SampleConfig);
+    var snapshot = ManagerService.CreateSnapshot("home", cfg, TunnelOptions.FromConfig(cfg), TunnelState.Disconnected);
+    var tunnel = new TunnelVm(snapshot);
+    vm.Tunnels.Add(tunnel);
+
+    bool ThrowsUnauth(Action act)
+    {
+        try { act(); return false; }
+        catch (UnauthorizedAccessException) { return true; }
+    }
+
+    Assert(ThrowsUnauth(() => vm.Add("x", SampleConfig, _ => true)), "Add requires admin");
+    Assert(ThrowsUnauth(() => vm.Import("x.conf", _ => true)), "Import requires admin");
+    Assert(ThrowsUnauth(() => vm.Export(tunnel, "out.conf")), "Export requires admin");
+    Assert(ThrowsUnauth(() => vm.SaveAsync(tunnel).GetAwaiter().GetResult()), "SaveAsync requires admin");
+    Assert(ThrowsUnauth(() => vm.DeleteAsync(tunnel).GetAwaiter().GetResult()), "DeleteAsync requires admin");
 });
 
 Console.WriteLine($"Tests: {passed} passed, {failed} failed.");

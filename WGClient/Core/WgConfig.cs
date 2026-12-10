@@ -52,19 +52,32 @@ public sealed class WgConfig
     public WgSection? Interface => Sections.FirstOrDefault(s => s.Name.Equals("Interface", StringComparison.OrdinalIgnoreCase));
     public IEnumerable<WgSection> Peers => Sections.Where(s => s.Name.Equals("Peer", StringComparison.OrdinalIgnoreCase));
 
+    static readonly HashSet<string> ScriptKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "PreUp", "PostUp", "PreDown", "PostDown",
+    };
+
     public static WgConfig Parse(string text)
     {
         var cfg = new WgConfig();
         WgSection? current = null;
         var lineNo = 0;
-        foreach (var raw in text.Replace("\r", "").Split('\n'))
+        foreach (var raw in text.TrimStart('\uFEFF').Replace("\r", "").Split('\n'))
         {
             lineNo++;
-            var line = raw;
-            var hash = line.IndexOf('#');
-            if (hash >= 0) line = line[..hash];
-            line = line.Trim();
-            if (line.Length == 0) continue;
+            var trimmed = raw.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
+
+            // Wie wireguard-windows (conf/parser.go): PreUp/PostUp/PreDown/PostDown behalten '#' im Befehl.
+            var eqRaw = trimmed.IndexOf('=');
+            var isScript = eqRaw > 0 && ScriptKeys.Contains(trimmed[..eqRaw].Trim());
+            var line = trimmed;
+            if (!isScript)
+            {
+                var hash = line.IndexOf('#');
+                if (hash >= 0) line = line[..hash].Trim();
+                if (line.Length == 0) continue;
+            }
 
             if (line.StartsWith('[') && line.EndsWith(']'))
             {

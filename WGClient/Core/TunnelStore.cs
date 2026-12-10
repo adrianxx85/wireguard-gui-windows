@@ -15,8 +15,20 @@ public sealed partial class TunnelStore
     public static readonly string Root =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "WGClient");
 
-    static string TunnelsDir => Path.Combine(Root, "tunnels");
-    static string ActiveDir => Path.Combine(Root, "active");
+    readonly string _root;
+    readonly bool _verifySecurity;
+
+    public TunnelStore() : this(Root, verifySecurity: true) { }
+
+    internal TunnelStore(string root, bool verifySecurity = true)
+    {
+        _root = root;
+        _verifySecurity = verifySecurity;
+    }
+
+    string TunnelsDir => Path.Combine(_root, "tunnels");
+    string ActiveDir => Path.Combine(_root, "active");
+    static string DefaultActiveDir => Path.Combine(Root, "active");
     static string PendingImportPath => Path.Combine(Root, "pending-import.txt");
 
     static readonly SecurityIdentifier SystemSid = new(WellKnownSidType.LocalSystemSid, null);
@@ -30,24 +42,32 @@ public sealed partial class TunnelStore
 
     public void EnsureCreated()
     {
-        EnsureDirectory(Root);
-        EnsureDirectory(TunnelsDir);
-        EnsureDirectory(ActiveDir);
+        EnsureDirectory(_root, _verifySecurity);
+        EnsureDirectory(TunnelsDir, _verifySecurity);
+        EnsureDirectory(ActiveDir, _verifySecurity);
     }
 
-    static void EnsureDirectory(string path)
+    static void EnsureDirectory(string path, bool verifySecurity)
     {
         var directory = new DirectoryInfo(path);
-        var sec = new DirectorySecurity();
-        sec.SetOwner(AdministratorsSid);
-        sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-        foreach (var sid in new[] { SystemSid, AdministratorsSid })
-            sec.AddAccessRule(new FileSystemAccessRule(sid,
-                FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-        directory.Create(sec);
-        RejectReparsePoint(directory);
-        VerifySecurity(directory, directory.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access));
+        if (verifySecurity)
+        {
+            var sec = new DirectorySecurity();
+            sec.SetOwner(AdministratorsSid);
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            foreach (var sid in new[] { SystemSid, AdministratorsSid })
+                sec.AddAccessRule(new FileSystemAccessRule(sid,
+                    FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            directory.Create(sec);
+            RejectReparsePoint(directory);
+            VerifySecurity(directory, directory.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access));
+        }
+        else
+        {
+            directory.Create();
+            RejectReparsePoint(directory);
+        }
     }
 
     static bool IsTrusted(IdentityReference? sid) => SystemSid.Equals(sid) || AdministratorsSid.Equals(sid);
@@ -76,9 +96,15 @@ public sealed partial class TunnelStore
             $"Abhilfe: WG Client beenden, den Ordner \"{Root}\" löschen und die .conf-Dateien danach neu importieren. " +
             "Wurde der Ordner nicht von dir angelegt oder verändert, prüfe den PC bitte auf Fremdzugriffe.");
 
-    static string CheckedFile(string path) => CheckedFile(path, out _);
+    string CheckedInstanceFile(string path) => CheckedFile(path, _verifySecurity, out _);
 
-    static string CheckedFile(string path, out bool exists)
+    string CheckedInstanceFile(string path, out bool exists) => CheckedFile(path, _verifySecurity, out exists);
+
+    static string CheckedFile(string path) => CheckedFile(path, verifySecurity: true, out _);
+
+    static string CheckedFile(string path, out bool exists) => CheckedFile(path, verifySecurity: true, out exists);
+
+    static string CheckedFile(string path, bool verifySecurity, out bool exists)
     {
         var file = new FileInfo(path);
         exists = false;
@@ -86,36 +112,52 @@ public sealed partial class TunnelStore
         {
             RejectReparsePoint(file);
             exists = true;
-            VerifySecurity(file, file.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access));
+            if (verifySecurity)
+                VerifySecurity(file, file.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access));
         }
         catch (FileNotFoundException) { }
         return path;
     }
 
-    static void WriteNewProtectedFile(string path, string text)
+    static void WriteNewProtectedFile(string path, string text, bool protectAcl = true)
     {
-        var security = new FileSecurity();
-        security.SetOwner(AdministratorsSid);
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        foreach (var sid in new[] { SystemSid, AdministratorsSid })
-            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
-        using var stream = new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.Read,
-            4096, FileOptions.None, security);
-        using var writer = new StreamWriter(stream);
-        writer.Write(text);
+        if (protectAcl)
+        {
+            var security = new FileSecurity();
+            security.SetOwner(AdministratorsSid);
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (var sid in new[] { SystemSid, AdministratorsSid })
+                security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+            using var stream = new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.None,
+                4096, FileOptions.None, security);
+            using var writer = new StreamWriter(stream);
+            writer.Write(text);
+        }
+        else
+        {
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            using var writer = new StreamWriter(stream);
+            writer.Write(text);
+        }
     }
 
-    static void WriteProtectedFileAtomic(string path, string text)
+    static void TryDeleteFile(string path)
     {
-        var target = CheckedFile(path);
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch { /* Bereinigung darf keinen ursprünglichen Fehler überdecken */ }
+    }
+
+    void WriteProtectedFileAtomic(string path, string text)
+    {
+        var target = CheckedInstanceFile(path);
         var dir = Path.GetDirectoryName(target) ?? throw new IOException("Ungültiger Zielpfad.");
         var staged = Path.Combine(dir, $"{Guid.NewGuid():N}.tmp");
         try
         {
-            WriteNewProtectedFile(staged, text);
+            WriteNewProtectedFile(staged, text, _verifySecurity);
             File.Move(staged, target, overwrite: true);
         }
-        finally { File.Delete(staged); }
+        finally { TryDeleteFile(staged); }
     }
 
     static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
@@ -143,7 +185,7 @@ public sealed partial class TunnelStore
             WriteNewProtectedFile(staged, Path.GetFullPath(path));
             File.Move(staged, Path.Combine(Root, id + ".txt"));
         }
-        finally { File.Delete(staged); }
+        finally { TryDeleteFile(staged); }
     }
 
     /// <summary>
@@ -219,14 +261,27 @@ public sealed partial class TunnelStore
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload));
     }
 
+    static string ValidateName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) ||
+            name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            name.Contains('/') || name.Contains('\\') || name.Contains(':') ||
+            name.Contains("..", StringComparison.Ordinal) ||
+            name.StartsWith('.') || name.EndsWith('.'))
+            throw new ArgumentException("Ungültiger Tunnelname.", nameof(name));
+        return name;
+    }
+
     const string ProfileExtension = ".wgprofile";
-    static string ProfilePath(string name) => Path.Combine(TunnelsDir, name + ProfileExtension);
+    string ProfilePath(string name) => Path.Combine(TunnelsDir, ValidateName(name) + ProfileExtension);
+    string ActiveFilePath(string name) => Path.Combine(ActiveDir, ValidateName(name) + ".conf");
 
     public sealed record Profile(string Config, TunnelOptions? Options);
 
     public Profile ReadProfile(string name)
     {
-        var profile = CheckedFile(ProfilePath(name), out var hasProfile);
+        ValidateName(name);
+        var profile = CheckedInstanceFile(ProfilePath(name), out var hasProfile);
         if (hasProfile)
         {
             var saved = JsonSerializer.Deserialize<Profile>(File.ReadAllText(profile), Json);
@@ -234,8 +289,8 @@ public sealed partial class TunnelStore
             return saved;
         }
 
-        var config = File.ReadAllText(CheckedFile(Path.Combine(TunnelsDir, name + ".conf")));
-        var path = CheckedFile(Path.Combine(TunnelsDir, name + ".json"));
+        var config = File.ReadAllText(CheckedInstanceFile(Path.Combine(TunnelsDir, name + ".conf")));
+        var path = CheckedInstanceFile(Path.Combine(TunnelsDir, name + ".json"));
         if (!File.Exists(path)) return new Profile(config, null);
         try { return new Profile(config, JsonSerializer.Deserialize<TunnelOptions>(File.ReadAllText(path), Json)); }
         catch (JsonException) { return new Profile(config, null); }
@@ -243,21 +298,22 @@ public sealed partial class TunnelStore
 
     public void SaveProfile(string name, string config, TunnelOptions options)
     {
+        ValidateName(name);
         WriteProtectedFileAtomic(ProfilePath(name), JsonSerializer.Serialize(new Profile(config, options), Json));
 
         // Veraltete Klartext-Dateien (vor 1.3.1) nach erfolgreicher Migration/Aktualisierung entfernen.
         foreach (var legacy in new[] { Path.Combine(TunnelsDir, name + ".conf"), Path.Combine(TunnelsDir, name + ".json") })
-            File.Delete(CheckedFile(legacy));
+            File.Delete(CheckedInstanceFile(legacy));
     }
 
-    public static string ActivePath(string name) => Path.Combine(ActiveDir, name + ".conf");
+    public static string ActivePath(string name) => Path.Combine(DefaultActiveDir, ValidateName(name) + ".conf");
 
     /// <summary>Ordner der effektiven Konfigurationen (Standalone: dort liegt auch das Tunnel-Log log.bin).</summary>
-    public static string ActiveDirectory => ActiveDir;
+    public static string ActiveDirectory => DefaultActiveDir;
 
     internal static void VerifyActiveConfig(string path)
     {
-        foreach (var directory in new[] { new DirectoryInfo(Root), new DirectoryInfo(ActiveDir) })
+        foreach (var directory in new[] { new DirectoryInfo(Root), new DirectoryInfo(DefaultActiveDir) })
         {
             RejectReparsePoint(directory);
             VerifySecurity(directory, directory.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access));
@@ -265,23 +321,35 @@ public sealed partial class TunnelStore
         CheckedFile(path, out var exists);
         if (!exists || !string.Equals(Path.GetExtension(path), ".conf", StringComparison.OrdinalIgnoreCase))
             throw new IOException("Die aktive Tunnel-Konfiguration fehlt oder ist ungültig.");
-        CheckedFile(Path.Combine(ActiveDir, "log.bin"));
+        CheckedFile(Path.Combine(DefaultActiveDir, "log.bin"));
     }
 
     /// <summary>Schreibt die effektive Konfiguration atomar; der Dateiname bestimmt den Tunnelnamen.</summary>
-    public void WriteActive(string name, string text) => WriteProtectedFileAtomic(ActivePath(name), text);
+    public void WriteActive(string name, string text) => WriteProtectedFileAtomic(ActiveFilePath(name), text);
+
+    /// <summary>Entfernt die aktive Konfiguration eines getrennten Tunnels (minimiert Schlüsselkopien auf der Festplatte).</summary>
+    internal static void TryDeleteActive(string name)
+    {
+        try
+        {
+            var path = CheckedFile(ActivePath(name), out var exists);
+            if (exists) File.Delete(path);
+        }
+        catch { /* Best-Effort-Bereinigung nach Dienststopp */ }
+    }
 
     public void Delete(string name)
     {
+        ValidateName(name);
         foreach (var path in new[]
                  {
                      Path.Combine(TunnelsDir, name + ".conf"),
                      Path.Combine(TunnelsDir, name + ".json"),
-                     ActivePath(name),
+                     ActiveFilePath(name),
                      ProfilePath(name),
                  })
         {
-            File.Delete(CheckedFile(path));
+            File.Delete(CheckedInstanceFile(path));
         }
     }
 }

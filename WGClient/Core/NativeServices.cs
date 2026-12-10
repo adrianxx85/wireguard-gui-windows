@@ -90,13 +90,22 @@ internal static class NativeServices
         {
             const uint access = SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE;
             var startType = autostart ? SERVICE_AUTO_START : SERVICE_DEMAND_START;
-            var service = CreateServiceW(scm, name, displayName, access,
-                SERVICE_WIN32_OWN_PROCESS, startType, SERVICE_ERROR_NORMAL,
-                binaryPathName, null, IntPtr.Zero, unrestrictedSid ? "Nsi\0TcpIp\0\0" : null, null, null);
-            if (service.IsInvalid)
+            var deps = unrestrictedSid ? "Nsi\0TcpIp\0\0" : null;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            ServiceHandle service;
+            while (true)
             {
+                service = CreateServiceW(scm, name, displayName, access,
+                    SERVICE_WIN32_OWN_PROCESS, startType, SERVICE_ERROR_NORMAL,
+                    binaryPathName, null, IntPtr.Zero, deps, null, null);
+                if (!service.IsInvalid) break;
                 var error = Marshal.GetLastWin32Error();
                 service.Dispose();
+                if (error == ERROR_SERVICE_MARKED_FOR_DELETE && sw.Elapsed < TimeSpan.FromSeconds(15))
+                {
+                    Thread.Sleep(250);
+                    continue;
+                }
                 if (error != ERROR_SERVICE_EXISTS) throw new System.ComponentModel.Win32Exception(error);
                 service = OpenServiceW(scm, name, access);
                 if (service.IsInvalid)
@@ -107,8 +116,11 @@ internal static class NativeServices
                 }
                 using (service)
                 {
+                    // Läuft der Dienst noch (z. B. manueller /install-manager aus neuem Ordner), erst sauber stoppen,
+                    // damit die aktualisierte Binärdatei/Konfiguration nach StartServiceW tatsächlich aktiv wird.
+                    StopIfRunning(service, TimeSpan.FromSeconds(15));
                     if (!ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, startType, SERVICE_ERROR_NORMAL,
-                            binaryPathName, null, IntPtr.Zero, unrestrictedSid ? "Nsi\0TcpIp\0\0" : null, null, null, displayName))
+                            binaryPathName, null, IntPtr.Zero, deps, null, null, displayName))
                         throw new System.ComponentModel.Win32Exception();
                     ConfigureAndStart(service, description, unrestrictedSid);
                     return;
@@ -117,6 +129,18 @@ internal static class NativeServices
             using (service) ConfigureAndStart(service, description, unrestrictedSid);
         }
         finally { CloseServiceHandle(scm); }
+    }
+
+    static void StopIfRunning(ServiceHandle service, TimeSpan timeout)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var stopRequested = false;
+        while (service.QueryStatus() != Status.Stopped && sw.Elapsed < timeout)
+        {
+            if (!stopRequested && service.QueryStatus() != Status.StopPending)
+                stopRequested = service.RequestStop();
+            Thread.Sleep(250);
+        }
     }
 
     static void ConfigureAndStart(ServiceHandle service, string description, bool unrestrictedSid)

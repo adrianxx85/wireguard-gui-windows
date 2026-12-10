@@ -26,7 +26,7 @@ public partial class App : Application
             ?? typeof(App).Assembly.GetName().Version?.ToString() ?? "unbekannt");
 
     WaitHandle? _mutex;
-    Mutex? _presenceMutex;
+    WaitHandle? _presenceMutex;
     Mutex? _adminMarker;
     WaitHandle? _showEvent;
     WaitHandle? _takeoverEvent;
@@ -53,6 +53,7 @@ public partial class App : Application
             return;
         }
 
+        var takeoverFailed = false;
         if (!isFirst && IsAdmin && !IsAdminInstanceRunning())
         {
             // Eine Standardbenutzer-Instanz läuft bereits → sie zum sauberen Beenden auffordern und übernehmen.
@@ -71,10 +72,19 @@ public partial class App : Application
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException) { break; }
             }
+            takeoverFailed = !isFirst;
         }
 
         if (!isFirst)
         {
+            if (takeoverFailed)
+            {
+                MessageBox.Show("Die laufende Instanz von WG Client konnte nicht automatisch beendet werden. " +
+                    "Bitte schließe offene Dialoge oder beende WG Client über das Tray-Symbol und versuche es erneut.",
+                    "WG Client", MessageBoxButton.OK, MessageBoxImage.Warning);
+                Shutdown(1);
+                return;
+            }
             // Läuft schon: ggf. .conf an die laufende Admin-Instanz übergeben, Fenster nach vorne holen, beenden
             if (confArgs.Count > 0 && IsAdmin)
             {
@@ -92,7 +102,7 @@ public partial class App : Application
         DispatcherUnhandledException += OnUnhandled;
         base.OnStartup(e);
 
-        try { _presenceMutex = new Mutex(false, PresenceMutexName); }
+        try { _presenceMutex = TryCreateMutexWithSddl(PresenceMutexName, PresenceMutexSddl, initialOwner: false, out _); }
         catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException) { /* nur Installer-Hinweis */ }
 
         if (IsAdmin)
@@ -111,9 +121,8 @@ public partial class App : Application
         }
         else
         {
-            try { _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName); }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException) { _showEvent = null; }
-            // Administratoren dürfen diese Standardbenutzer-Instanz zur Übernahme beenden.
+            // Auch Over-the-Shoulder-Administratoren dürfen das Fenster in den Vordergrund holen oder übernehmen.
+            _showEvent = TryCreateEventWithSddl(ShowEventName, "D:(A;;0x001F0003;;;SY)(A;;0x001F0003;;;BA)(A;;0x001F0003;;;OW)");
             _takeoverEvent = TryCreateEventWithSddl(TakeoverEventName, "D:(A;;0x001F0003;;;SY)(A;;0x001F0003;;;BA)(A;;0x001F0003;;;OW)");
         }
 
@@ -233,20 +242,25 @@ public partial class App : Application
     const int ErrorAlreadyExists = 183;
     // Erlaubt SYSTEM, Administratoren (auch bei Over-the-Shoulder-UAC) und dem Eigentümer die Koordination der Sitzungssperre.
     const string SessionMutexSddl = "D:(A;;0x001F0001;;;SY)(A;;0x001F0001;;;BA)(A;;0x001F0001;;;OW)";
+    // Erlaubt allen angemeldeten Benutzern (Multi-User/RDP), den globalen Installer-Präsenz-Mutex zu öffnen.
+    const string PresenceMutexSddl = "D:(A;;0x001F0001;;;SY)(A;;0x001F0001;;;BA)(A;;0x00100001;;;AU)";
 
     sealed class NativeWaitHandle : WaitHandle
     {
         public NativeWaitHandle(SafeWaitHandle handle) => SafeWaitHandle = handle;
     }
 
-    static WaitHandle CreateSessionMutex(string name, out bool createdNew)
+    static WaitHandle CreateSessionMutex(string name, out bool createdNew) =>
+        TryCreateMutexWithSddl(name, SessionMutexSddl, initialOwner: true, out createdNew);
+
+    static WaitHandle TryCreateMutexWithSddl(string name, string sddl, bool initialOwner, out bool createdNew)
     {
-        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(SessionMutexSddl, 1, out var sd, IntPtr.Zero))
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out var sd, IntPtr.Zero))
         {
             try
             {
                 var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>(), lpSecurityDescriptor = sd };
-                var handle = CreateMutexW(ref sa, true, name);
+                var handle = CreateMutexW(ref sa, initialOwner, name);
                 var err = Marshal.GetLastWin32Error();
                 if (handle != IntPtr.Zero)
                 {
@@ -257,7 +271,7 @@ public partial class App : Application
             }
             finally { LocalFree(sd); }
         }
-        return new Mutex(true, name, out createdNew);
+        return new Mutex(initialOwner, name, out createdNew);
     }
 
     static WaitHandle? TryCreateEventWithSddl(string name, string sddl)

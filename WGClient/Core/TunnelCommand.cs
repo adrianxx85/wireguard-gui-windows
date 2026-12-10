@@ -73,8 +73,9 @@ internal static class TunnelCommand
 
         if (connect)
         {
-            // Ein laufender Tunnel wird nicht neu gestartet – das würde bestehende Verbindungen kurz unterbrechen.
+            // Ein laufender oder startender Tunnel wird nicht neu gestartet – das würde bestehende Verbindungen unterbrechen.
             if (state == TunnelState.Running) return $"\"{name}\" ist bereits verbunden.";
+            if (state == TunnelState.Starting) return $"\"{name}\" verbindet bereits …";
             var running = await control.ConnectAsync(name).ConfigureAwait(false);
             return running
                 ? $"\"{name}\" verbunden."

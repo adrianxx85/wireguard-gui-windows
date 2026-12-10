@@ -172,6 +172,12 @@ public sealed class MainVm : ObservableObject
         else await ConnectAsync(t);
     }
 
+    static bool IsManagerRunning()
+    {
+        try { return NativeServices.Query(ManagerProtocol.ServiceName) == NativeServices.Status.Running; }
+        catch { return false; }
+    }
+
     public async Task ConnectAsync(TunnelVm t)
     {
         var running = false;
@@ -183,7 +189,13 @@ public sealed class MainVm : ObservableObject
             if (errors.Count > 0) throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
 
             await RunBusy(t, $"Verbinde \"{t.Name}\" …", async () =>
-                running = await WireGuardService.ConnectAsync(t.Name, t.Saved.Autostart, () => _store.WriteActive(t.Name, cfg.Serialize())));
+            {
+                // Läuft der Manager-Dienst, über ihn serialisieren (gemeinsame Tunnel-Sperre mit Desktop-Verknüpfungen).
+                if (IsManagerRunning() && await ManagerClient.PingAsync())
+                    running = await ManagerClient.ConnectAsync(t.Name);
+                else
+                    running = await WireGuardService.ConnectAsync(t.Name, t.Saved.Autostart, () => _store.WriteActive(t.Name, cfg.Serialize()));
+            });
         }
         else
         {
@@ -199,7 +211,15 @@ public sealed class MainVm : ObservableObject
     public async Task DisconnectAsync(TunnelVm t)
     {
         if (IsAdmin)
-            await RunBusy(t, $"Trenne \"{t.Name}\" …", () => WireGuardService.DisconnectAsync(t.Name));
+        {
+            await RunBusy(t, $"Trenne \"{t.Name}\" …", async () =>
+            {
+                if (IsManagerRunning() && await ManagerClient.PingAsync())
+                    await ManagerClient.DisconnectAsync(t.Name);
+                else
+                    await WireGuardService.DisconnectAsync(t.Name);
+            });
+        }
         else
             await RunBusy(t, $"Trenne \"{t.Name}\" …", () => ManagerClient.DisconnectAsync(t.Name));
 
@@ -252,16 +272,26 @@ public sealed class MainVm : ObservableObject
         StatusMessage = $"Konfiguration exportiert nach {path}";
     }
 
-    public async Task LoadLogAsync()
+    /// <returns>true, wenn das geladene Log noch zur aktuellen Auswahl gehört.</returns>
+    public async Task<bool> LoadLogAsync()
     {
         var version = ++_logRequestVersion;
         var filter = LogOnlySelected ? Selected?.Name : null;
         LogText = "Lade Log …";
-        var text = IsAdmin
-            ? await WireGuardService.DumpLogAsync(filter)
-            : await ManagerClient.DumpLogAsync(filter);
-        if (version != _logRequestVersion) return;
-        LogText = string.IsNullOrWhiteSpace(text) ? "(keine Einträge)" : text;
+        try
+        {
+            var text = IsAdmin
+                ? await WireGuardService.DumpLogAsync(filter)
+                : await ManagerClient.DumpLogAsync(filter);
+            if (version != _logRequestVersion) return false;
+            LogText = string.IsNullOrWhiteSpace(text) ? "(keine Einträge)" : text;
+            return true;
+        }
+        catch
+        {
+            if (version == _logRequestVersion) LogText = "";
+            throw;
+        }
     }
 
     public async Task RefreshAsync()
@@ -305,20 +335,17 @@ public sealed class MainVm : ObservableObject
                     if (fingerprint is not null && _profilesFingerprint is null)
                         _profilesFingerprint = fingerprint;
 
+                    var byName = states.ToDictionary(s => s.Name, StringComparer.OrdinalIgnoreCase);
                     if ((wasUnavailable || !knownNames.SetEquals(remoteNames) || fingerprintChanged) && !Tunnels.Any(t => t.IsBusy))
                     {
                         await LoadViaManagerAsync();
-                        _profilesFingerprint = fingerprint;
+                        if (!ManagerUnavailable) _profilesFingerprint = fingerprint;
                     }
-                    else
+                    foreach (var t in Tunnels.ToList())
                     {
-                        var byName = states.ToDictionary(s => s.Name, StringComparer.OrdinalIgnoreCase);
-                        foreach (var t in Tunnels.ToList())
-                        {
-                            if (t.IsBusy || !byName.TryGetValue(t.Name, out var s)) continue;
-                            t.State = s.State;
-                            t.Stats = s.State == TunnelState.Running ? s.Stats : null;
-                        }
+                        if (t.IsBusy || !byName.TryGetValue(t.Name, out var s)) continue;
+                        t.State = s.State;
+                        t.Stats = s.State == TunnelState.Running ? s.Stats : null;
                     }
                 }
                 catch

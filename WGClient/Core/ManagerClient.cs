@@ -75,7 +75,8 @@ internal static class ManagerClient
         {
             await pipe.ConnectAsync(connectCts.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or IOException)
+        catch (Exception ex) when (ex is TimeoutException or IOException ||
+            (ex is OperationCanceledException && !token.IsCancellationRequested))
         {
             throw new InvalidOperationException("Der WG-Client-Dienst ist nicht erreichbar. Bitte prüfe den Dienst „WG Client Manager“ oder starte WG Client als Administrator.", ex);
         }

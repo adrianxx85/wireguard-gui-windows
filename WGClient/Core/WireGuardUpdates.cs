@@ -135,30 +135,56 @@ internal static class WireGuardUpdates
     {
         if (!await OfficialUpdater.WaitAsync(0).ConfigureAwait(false))
             throw new InvalidOperationException("Der WireGuard-Updater läuft bereits.");
+        var releaseInFinally = true;
         try
         {
             var exe = WireGuardService.WireGuardExe;
             ServiceFiles.Verify(exe);
             var start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(exe)! };
             start.ArgumentList.Add("/update");
-            using var process = Process.Start(start) ?? throw new InvalidOperationException("WireGuard-Updater konnte nicht gestartet werden.");
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeoutCts.CancelAfter(OfficialUpdaterTimeout);
+            var process = Process.Start(start) ?? throw new InvalidOperationException("WireGuard-Updater konnte nicht gestartet werden.");
+            var disposeProcess = true;
             try
             {
-                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeoutCts.CancelAfter(OfficialUpdaterTimeout);
+                try
+                {
+                    await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    try { process.Kill(true); } catch { /* ignorieren */ }
+                    throw new TimeoutException("Der WireGuard-Updater reagiert seit über 5 Minuten nicht.");
+                }
+                catch (OperationCanceledException)
+                {
+                    // Fenster wurde geschlossen, während der Updater (ggf. mitten im MSI) noch läuft:
+                    // Prozess nicht abbrechen, Sperre aber erst nach Prozessende wieder freigeben.
+                    releaseInFinally = false;
+                    disposeProcess = false;
+                    _ = process.WaitForExitAsync().ContinueWith(_ =>
+                    {
+                        process.Dispose();
+                        OfficialUpdater.Release();
+                    }, TaskScheduler.Default);
+                    throw;
+                }
+                // Das WireGuard-MSI beendet beim Installieren alle wireguard.exe aus dem Programmordner – auch diesen
+                // Updater (KillWireGuardProcesses, Code STATUS_DLL_INIT_FAILED_LOGOFF). Ob das Update gelang, zeigt die Version.
+                if (process.ExitCode is not (0 or KilledByInstaller))
+                    throw new InvalidOperationException($"Der WireGuard-Updater endete mit Code {process.ExitCode}.");
+                return process.ExitCode == KilledByInstaller;
             }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            finally
             {
-                throw new TimeoutException("Der WireGuard-Updater reagiert seit über 5 Minuten nicht.");
+                if (disposeProcess) process.Dispose();
             }
-            // Das WireGuard-MSI beendet beim Installieren alle wireguard.exe aus dem Programmordner – auch diesen
-            // Updater (KillWireGuardProcesses, Code STATUS_DLL_INIT_FAILED_LOGOFF). Ob das Update gelang, zeigt die Version.
-            if (process.ExitCode is not (0 or KilledByInstaller))
-                throw new InvalidOperationException($"Der WireGuard-Updater endete mit Code {process.ExitCode}.");
-            return process.ExitCode == KilledByInstaller;
         }
-        finally { OfficialUpdater.Release(); }
+        finally
+        {
+            if (releaseInFinally) OfficialUpdater.Release();
+        }
     }
 
     /// <summary>Wartet nach Beenden des Updaters durch das MSI darauf, dass die neue wireguard.exe geschrieben wurde.</summary>

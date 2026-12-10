@@ -69,30 +69,32 @@ public static class WireGuardService
     static readonly TimeSpan RemoveTimeout = TimeSpan.FromSeconds(15);
 
     /// <returns>true, wenn der Tunnel läuft; false, wenn der Dienst nach dem Zeitlimit noch startet.</returns>
-    public static async Task<bool> ConnectAsync(string tunnel, bool autostart, Action writeConfig)
+    public static async Task<bool> ConnectAsync(string tunnel, bool autostart, Action writeConfig, CancellationToken token = default)
     {
         EnsureInstalled();
+        token.ThrowIfCancellationRequested();
         if (IsServiceInstalled(tunnel))
         {
             if (!IsOwned(tunnel))
                 throw new InvalidOperationException($"Ein anderer WireGuard-Dienst verwendet bereits den Namen \"{tunnel}\".");
             if (Embedded) EmbeddedTunnel.VerifyInstallation();
-            await DisconnectAsync(tunnel);
+            await DisconnectAsync(tunnel, token);
             // Vor dem Neuanlegen muss der alte Dienst wirklich entfernt sein, sonst schlägt die Installation fehl.
-            if (!await WaitUntilAsync(() => !IsServiceInstalled(tunnel), RemoveTimeout))
+            if (!await WaitUntilAsync(() => !IsServiceInstalled(tunnel), RemoveTimeout, token))
                 throw new InvalidOperationException($"Der Dienstname \"{tunnel}\" ist weiterhin belegt. " +
                     "Ist die Windows-Diensteverwaltung geöffnet? Bitte schließen und erneut versuchen.");
         }
 
+        token.ThrowIfCancellationRequested();
         writeConfig();
         try
         {
             if (Embedded)
-                await Task.Run(() => EmbeddedTunnel.Install(tunnel, TunnelStore.ActivePath(tunnel), autostart));
+                await Task.Run(() => EmbeddedTunnel.Install(tunnel, TunnelStore.ActivePath(tunnel), autostart), token);
             else
             {
                 ServiceFiles.Verify(WireGuardExe, WgExe);
-                var (code, output) = await RunAsync(WireGuardExe, "/installtunnelservice", TunnelStore.ActivePath(tunnel));
+                var (code, output) = await RunAsync(WireGuardExe, token, "/installtunnelservice", TunnelStore.ActivePath(tunnel));
                 if (code != 0)
                     throw new InvalidOperationException($"wireguard.exe hat den Tunnel nicht gestartet (Code {code}). {output}".Trim());
             }
@@ -101,7 +103,7 @@ public static class WireGuardService
             if (!Embedded && !autostart)
             {
                 if (!IsOwned(tunnel)) throw new InvalidOperationException($"Der Dienst für \"{tunnel}\" wurde nicht gefunden.");
-                var (scCode, scOutput) = await RunAsync(Path.Combine(Environment.SystemDirectory, "sc.exe"),
+                var (scCode, scOutput) = await RunAsync(Path.Combine(Environment.SystemDirectory, "sc.exe"), token,
                     "config", ServiceName(tunnel), "start=", "demand");
                 if (scCode != 0)
                     throw new InvalidOperationException($"Autostart konnte nicht deaktiviert werden (Code {scCode}). {scOutput}".Trim());
@@ -113,7 +115,12 @@ public static class WireGuardService
                 TunnelState.Running => true,
                 TunnelState.Starting => false,
                 _ => throw new InvalidOperationException($"Der Dienst für \"{tunnel}\" wurde vorzeitig beendet. Details stehen im WireGuard-Log.")
-            }, StartTimeout);
+            }, StartTimeout, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // Dienststopp des Managers unterbricht nur das Warten, nicht einen bereits gestarteten Tunnel.
+            throw;
         }
         catch (Exception startError)
         {
@@ -126,9 +133,10 @@ public static class WireGuardService
         }
     }
 
-    public static async Task DisconnectAsync(string tunnel)
+    public static async Task DisconnectAsync(string tunnel, CancellationToken token = default)
     {
         if (!IsOwned(tunnel)) return;
+        token.ThrowIfCancellationRequested();
         using var service = NativeServices.OpenForRemoval(ServiceName(tunnel), out var markedForDeletion);
         if (service is not null)
         {
@@ -141,26 +149,31 @@ public static class WireGuardService
                 if (!stopRequested && status != NativeServices.Status.StopPending)
                     stopRequested = service.RequestStop();
                 return false;
-            }, RemoveTimeout));
+            }, RemoveTimeout, token), token);
             if (stopped)
             {
                 service.DeleteStopped();
+                TunnelStore.TryDeleteActive(tunnel);
                 return;
             }
             // Nicht rechtzeitig gestoppt: zum Löschen markieren, damit der Dienst spätestens beim Stopp verschwindet
             // und nicht beim nächsten Windows-Start (Autostart) wieder verbindet.
             service.MarkForDeletion();
         }
-        else if (!markedForDeletion || await WaitUntilAsync(() => !IsServiceInstalled(tunnel), RemoveTimeout)) return;
+        else if (!markedForDeletion || await WaitUntilAsync(() => !IsServiceInstalled(tunnel), RemoveTimeout, token))
+        {
+            TunnelStore.TryDeleteActive(tunnel);
+            return;
+        }
         throw new TimeoutException($"Der Dienst für \"{tunnel}\" wurde nicht rechtzeitig gestoppt.");
     }
 
-    public static async Task<TunnelStats?> GetStatsAsync(string tunnel)
+    public static async Task<TunnelStats?> GetStatsAsync(string tunnel, CancellationToken token = default)
     {
-        if (Embedded) return await Task.Run(() => EmbeddedTunnel.GetStats(tunnel));
+        if (Embedded) return await Task.Run(() => EmbeddedTunnel.GetStats(tunnel), token);
         if (!OfficialInstalled) return null;
         ServiceFiles.Verify(WireGuardExe, WgExe);
-        var (code, output) = await RunAsync(WgExe, "show", tunnel, "dump");
+        var (code, output) = await RunAsync(WgExe, token, "show", tunnel, "dump");
         if (code != 0) return null;
 
         long rx = 0, tx = 0, handshake = 0;
@@ -180,16 +193,16 @@ public static class WireGuardService
 
     const int LogStampLength = 26; // "yyyy-MM-dd HH:mm:ss.ffffff"
 
-    public static async Task<string> DumpLogAsync(string? tunnelFilter, int maxLines = 400)
+    public static async Task<string> DumpLogAsync(string? tunnelFilter, int maxLines = 400, CancellationToken token = default)
     {
         var backend = string.IsNullOrEmpty(tunnelFilter) ? null : GetBackend(tunnelFilter);
         var lines = new List<string>();
         if (backend != ServiceBackend.Official)
-            lines.AddRange(await Task.Run(EmbeddedTunnel.ReadLog));
+            lines.AddRange(await Task.Run(EmbeddedTunnel.ReadLog, token));
         if (backend != ServiceBackend.Embedded && File.Exists(WireGuardExe))
         {
             ServiceFiles.Verify(WireGuardExe);
-            var (code, output) = await RunAsync(WireGuardExe, "/dumplog");
+            var (code, output) = await RunAsync(WireGuardExe, token, "/dumplog");
             if (code == 0)
                 lines.AddRange(output.Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries));
         }
@@ -208,15 +221,16 @@ public static class WireGuardService
     }
 
     /// <returns>true, sobald die Bedingung erfüllt ist; false nach Ablauf des Zeitlimits.</returns>
-    static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout, CancellationToken token = default)
     {
         var sw = Stopwatch.StartNew();
-        while (!condition())
+        while (true)
         {
+            token.ThrowIfCancellationRequested();
+            if (condition()) return true;
             if (sw.Elapsed >= timeout) return false;
-            await Task.Delay(300);
+            await Task.Delay(300, token);
         }
-        return true;
     }
 
     // ---------- Schlüssel (X25519 über Windows-CNG, siehe WgKeys) ----------
@@ -234,7 +248,7 @@ public static class WireGuardService
         }
     }
 
-    static async Task<(int ExitCode, string Output)> RunAsync(string exe, params string[] args)
+    static async Task<(int ExitCode, string Output)> RunAsync(string exe, CancellationToken token, params string[] args)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -250,7 +264,8 @@ public static class WireGuardService
         using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} konnte nicht gestartet werden.");
         var stdout = p.StandardOutput.ReadToEndAsync();
         var stderr = p.StandardError.ReadToEndAsync();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        cts.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
             await p.WaitForExitAsync(cts.Token);
@@ -260,6 +275,7 @@ public static class WireGuardService
             try { p.Kill(true); } catch { /* ignorieren */ }
             _ = stdout.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             _ = stderr.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            if (token.IsCancellationRequested) throw;
             throw new TimeoutException($"{Path.GetFileName(exe)} reagiert nicht.");
         }
         return (p.ExitCode, ((await stdout) + (await stderr)).Trim());

@@ -36,7 +36,7 @@ public partial class MainWindow : Window
 
         if (_exiting) return;
 
-        _tray = new TrayIcon(ShowFromTray, () => App.OpenUrl(App.CoffeeUrl), ExitApp);
+        _tray = new TrayIcon(ShowFromTray, () => OpenUrlSafe(App.CoffeeUrl), ExitApp);
         UpdateTray();
         _timer.Start();
 
@@ -121,7 +121,13 @@ public partial class MainWindow : Window
         _tray?.SetStatus(active.Count > 0 || stopping, "WG Client – " + status);
     }
 
-    void Coffee_Click(object sender, RoutedEventArgs e) => App.OpenUrl(App.CoffeeUrl);
+    void Coffee_Click(object sender, RoutedEventArgs e) => OpenUrlSafe(App.CoffeeUrl);
+
+    void OpenUrlSafe(string url)
+    {
+        try { App.OpenUrl(url); }
+        catch (Exception ex) { ShowError("Link konnte nicht geöffnet werden", ex); }
+    }
 
     void Settings_Click(object sender, RoutedEventArgs e) => new SettingsWindow(() => _vm.Tunnels
         .Where(t => t.IsBusy || t.State != Core.TunnelState.Disconnected).Select(t => t.Name).ToArray()) { Owner = this }.ShowDialog();
@@ -252,19 +258,17 @@ public partial class MainWindow : Window
     {
         try
         {
-            await _vm.LoadLogAsync();
-            LogBox.ScrollToEnd();
+            if (await _vm.LoadLogAsync()) LogBox.ScrollToEnd();
         }
         catch (Exception ex)
         {
-            _vm.LogText = "";
             ShowError("Log konnte nicht gelesen werden", ex);
         }
     }
 
     void Hyperlink_RequestNavigate(object sender, RequestNavigateEventArgs e)
     {
-        App.OpenUrl(e.Uri.AbsoluteUri);
+        OpenUrlSafe(e.Uri.AbsoluteUri);
         e.Handled = true;
     }
 

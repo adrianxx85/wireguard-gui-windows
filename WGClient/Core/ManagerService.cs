@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -22,7 +21,60 @@ internal static class ManagerService
     static readonly SecurityIdentifier InteractiveSid = new(WellKnownSidType.InteractiveSid, null);
     static readonly SecurityIdentifier NetworkSid = new(WellKnownSidType.NetworkSid, null);
 
-    static readonly ConcurrentDictionary<string, SemaphoreSlim> TunnelLocks = new(StringComparer.OrdinalIgnoreCase);
+    sealed class TunnelLockEntry
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public int RefCount;
+    }
+
+    static readonly Dictionary<string, TunnelLockEntry> TunnelLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    static async Task<IDisposable> AcquireTunnelLockAsync(string name, CancellationToken token)
+    {
+        TunnelLockEntry entry;
+        lock (TunnelLocks)
+        {
+            if (!TunnelLocks.TryGetValue(name, out entry!))
+                TunnelLocks[name] = entry = new TunnelLockEntry();
+            entry.RefCount++;
+        }
+        try
+        {
+            await entry.Gate.WaitAsync(token).ConfigureAwait(false);
+            return new TunnelLockReleaser(name, entry);
+        }
+        catch
+        {
+            ReleaseTunnelLockRef(name, entry, releaseGate: false);
+            throw;
+        }
+    }
+
+    static void ReleaseTunnelLockRef(string name, TunnelLockEntry entry, bool releaseGate)
+    {
+        if (releaseGate) entry.Gate.Release();
+        var dispose = false;
+        lock (TunnelLocks)
+        {
+            entry.RefCount--;
+            if (entry.RefCount == 0 && TunnelLocks.TryGetValue(name, out var current) && ReferenceEquals(current, entry))
+            {
+                TunnelLocks.Remove(name);
+                dispose = true;
+            }
+        }
+        if (dispose) entry.Gate.Dispose();
+    }
+
+    sealed class TunnelLockReleaser(string name, TunnelLockEntry entry) : IDisposable
+    {
+        int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                ReleaseTunnelLockRef(name, entry, releaseGate: true);
+        }
+    }
 
     static string ExePath => Environment.ProcessPath ?? throw new InvalidOperationException("Programmpfad unbekannt.");
     public static string ServiceCommandLine => $"\"{ExePath}\" {ManagerSwitch}";
@@ -113,7 +165,7 @@ internal static class ManagerService
     {
         if (control is SERVICE_CONTROL_STOP or SERVICE_CONTROL_SHUTDOWN)
         {
-            ReportStatus(SERVICE_STOP_PENDING, 0, 5000);
+            ReportStatus(SERVICE_STOP_PENDING, 0, 10000, checkPoint: 1);
             try { _serviceCts?.Cancel(); } catch (ObjectDisposedException) { }
             return 0;
         }
@@ -121,7 +173,7 @@ internal static class ManagerService
         return ERROR_CALL_NOT_IMPLEMENTED;
     }
 
-    static void ReportStatus(uint state, uint controlsAccepted, uint waitHint, uint exitCode = 0)
+    static void ReportStatus(uint state, uint controlsAccepted, uint waitHint, uint exitCode = 0, uint checkPoint = 0)
     {
         var status = new SERVICE_STATUS
         {
@@ -129,6 +181,7 @@ internal static class ManagerService
             dwCurrentState = state,
             dwControlsAccepted = controlsAccepted,
             dwWin32ExitCode = exitCode,
+            dwCheckPoint = checkPoint,
             dwWaitHint = waitHint,
         };
         SetServiceStatus(_statusHandle, ref status);
@@ -139,6 +192,8 @@ internal static class ManagerService
     static PipeSecurity CreatePipeSecurity()
     {
         var security = new PipeSecurity();
+        // Besitzer explizit auf LocalSystem setzen (unabhängig von Gruppenrichtlinien für Administratoren-Besitz).
+        security.SetOwner(SystemSid);
         // Remote-SMB-Zugriffe explizit blockieren; nur lokal/RDP angemeldete Benutzer zulassen.
         security.AddAccessRule(new PipeAccessRule(NetworkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
         security.AddAccessRule(new PipeAccessRule(SystemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
@@ -160,7 +215,7 @@ internal static class ManagerService
     internal static async Task RunPipeServerAsync(
         string pipeName,
         PipeSecurity? security,
-        Func<ManagerRequest, Task<ManagerResponse>> handler,
+        Func<ManagerRequest, CancellationToken, Task<ManagerResponse>> handler,
         CancellationToken token)
     {
         const int maxConcurrentClients = 32;
@@ -172,9 +227,12 @@ internal static class ManagerService
         {
             while (!token.IsCancellationRequested)
             {
+                activeClients.RemoveAll(t => t.IsCompleted);
                 if (nextPipe is null)
                 {
-                    try { nextPipe = CreatePipeInstance(pipeName, security, firstInstance: false); }
+                    // Sind keine Client-Instanzen mehr offen, erneut FirstPipeInstance erzwingen (Schutz gegen Pipe-Squatting).
+                    var requireFirst = activeClients.Count == 0;
+                    try { nextPipe = CreatePipeInstance(pipeName, security, firstInstance: requireFirst); }
                     catch when (token.IsCancellationRequested) { break; }
                     catch
                     {
@@ -223,13 +281,14 @@ internal static class ManagerService
         finally
         {
             if (nextPipe is not null) await nextPipe.DisposeAsync().ConfigureAwait(false);
-            if (activeClients.Count > 0) await Task.WhenAll(activeClients).ConfigureAwait(false);
+            if (activeClients.Count > 0)
+                await Task.WhenAny(Task.WhenAll(activeClients), Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
         }
     }
 
     static async Task HandleClientAsync(
         NamedPipeServerStream pipe,
-        Func<ManagerRequest, Task<ManagerResponse>> handler,
+        Func<ManagerRequest, CancellationToken, Task<ManagerResponse>> handler,
         SemaphoreSlim clientSlots,
         CancellationToken token)
     {
@@ -246,7 +305,8 @@ internal static class ManagerService
                     if (request is null) return;
 
                     ManagerResponse response;
-                    try { response = await handler(request).ConfigureAwait(false); }
+                    try { response = await handler(request, token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
                     catch (Exception ex) { response = new ManagerResponse(false, ex.Message); }
 
                     using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -272,15 +332,15 @@ internal static class ManagerService
 
     // ---------- Strikte Befehlsausführung (Allowlist) ----------
 
-    static async Task<ManagerResponse> HandleRequestAsync(ManagerRequest request) =>
+    static async Task<ManagerResponse> HandleRequestAsync(ManagerRequest request, CancellationToken token) =>
         request.Command switch
         {
             "ping" => new ManagerResponse(true),
             "list" => new ManagerResponse(true, Tunnels: BuildSnapshots()),
-            "states" => await QueryStatesResponseAsync().ConfigureAwait(false),
-            "connect" => await ConnectTunnelAsync(request.Name).ConfigureAwait(false),
-            "disconnect" => await DisconnectTunnelAsync(request.Name).ConfigureAwait(false),
-            "log" => await ReadLogAsync(request.Name).ConfigureAwait(false),
+            "states" => await QueryStatesResponseAsync(token).ConfigureAwait(false),
+            "connect" => await ConnectTunnelAsync(request.Name, token).ConfigureAwait(false),
+            "disconnect" => await DisconnectTunnelAsync(request.Name, token).ConfigureAwait(false),
+            "log" => await ReadLogAsync(request.Name, token).ConfigureAwait(false),
             _ => new ManagerResponse(false, "Unbekannter Befehl."),
         };
 
@@ -336,74 +396,66 @@ internal static class ManagerService
         return result;
     }
 
-    static async Task<ManagerResponse> QueryStatesResponseAsync()
+    static async Task<ManagerResponse> QueryStatesResponseAsync(CancellationToken token)
     {
         var store = CreateStore();
         var fingerprint = store.GetProfilesFingerprint();
         var result = new List<TunnelStateSnapshot>();
         foreach (var name in store.ListNames())
         {
+            token.ThrowIfCancellationRequested();
             var state = WireGuardService.GetState(name);
-            var stats = state == TunnelState.Running ? await WireGuardService.GetStatsAsync(name).ConfigureAwait(false) : null;
+            var stats = state == TunnelState.Running ? await WireGuardService.GetStatsAsync(name, token).ConfigureAwait(false) : null;
             result.Add(new TunnelStateSnapshot(name, state, stats));
         }
         return new ManagerResponse(true, States: result, ProfilesFingerprint: fingerprint);
     }
 
     /// <summary>Verbindet ohne Pipe (erhöhter Prozess, Manager-Dienst nicht erreichbar).</summary>
-    internal static async Task<bool> ConnectLocalAsync(string name) =>
-        (await ConnectTunnelAsync(name).ConfigureAwait(false)).Running ?? false;
+    internal static async Task<bool> ConnectLocalAsync(string name, CancellationToken token = default) =>
+        (await ConnectTunnelAsync(name, token).ConfigureAwait(false)).Running ?? false;
 
     /// <summary>Trennt ohne Pipe (erhöhter Prozess, Manager-Dienst nicht erreichbar).</summary>
-    internal static Task DisconnectLocalAsync(string name) => DisconnectTunnelAsync(name);
+    internal static Task DisconnectLocalAsync(string name, CancellationToken token = default) =>
+        DisconnectTunnelAsync(name, token);
 
-    static async Task<ManagerResponse> ConnectTunnelAsync(string? requestedName)
+    static async Task<ManagerResponse> ConnectTunnelAsync(string? requestedName, CancellationToken token)
     {
         var store = CreateStore();
         var name = ResolveExistingTunnel(store, requestedName)
             ?? throw new InvalidOperationException("Der angeforderte Tunnel existiert nicht.");
-        var gate = TunnelLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var profile = store.ReadProfile(name);
-            var original = WgConfig.Parse(profile.Config);
-            var opts = profile.Options ?? TunnelOptions.FromConfig(original);
-            opts.UpdateImportedDefaults(original);
-            var effective = ConfigBuilder.Build(original, opts);
-            var errors = effective.Validate();
-            if (errors.Count > 0) throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
+        using var _ = await AcquireTunnelLockAsync(name, token).ConfigureAwait(false);
+        var profile = store.ReadProfile(name);
+        var original = WgConfig.Parse(profile.Config);
+        var opts = profile.Options ?? TunnelOptions.FromConfig(original);
+        opts.UpdateImportedDefaults(original);
+        var effective = ConfigBuilder.Build(original, opts);
+        var errors = effective.Validate();
+        if (errors.Count > 0) throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
 
-            var running = await WireGuardService.ConnectAsync(name, opts.Autostart, () => store.WriteActive(name, effective.Serialize()))
-                .ConfigureAwait(false);
-            return new ManagerResponse(true, Running: running, State: WireGuardService.GetState(name));
-        }
-        finally { gate.Release(); }
+        var running = await WireGuardService.ConnectAsync(name, opts.Autostart, () => store.WriteActive(name, effective.Serialize()), token)
+            .ConfigureAwait(false);
+        return new ManagerResponse(true, Running: running, State: WireGuardService.GetState(name));
     }
 
-    static async Task<ManagerResponse> DisconnectTunnelAsync(string? requestedName)
+    static async Task<ManagerResponse> DisconnectTunnelAsync(string? requestedName, CancellationToken token)
     {
         var store = CreateStore();
         var name = ResolveExistingTunnel(store, requestedName)
             ?? throw new InvalidOperationException("Der angeforderte Tunnel existiert nicht.");
-        var gate = TunnelLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            await WireGuardService.DisconnectAsync(name).ConfigureAwait(false);
-            return new ManagerResponse(true, State: WireGuardService.GetState(name));
-        }
-        finally { gate.Release(); }
+        using var _ = await AcquireTunnelLockAsync(name, token).ConfigureAwait(false);
+        await WireGuardService.DisconnectAsync(name, token).ConfigureAwait(false);
+        return new ManagerResponse(true, State: WireGuardService.GetState(name));
     }
 
-    static async Task<ManagerResponse> ReadLogAsync(string? requestedFilter)
+    static async Task<ManagerResponse> ReadLogAsync(string? requestedFilter, CancellationToken token)
     {
         var store = CreateStore();
         string? filter = null;
         if (!string.IsNullOrWhiteSpace(requestedFilter))
             filter = ResolveExistingTunnel(store, requestedFilter)
                 ?? throw new InvalidOperationException("Der angeforderte Tunnel existiert nicht.");
-        var log = await WireGuardService.DumpLogAsync(filter).ConfigureAwait(false);
+        var log = await WireGuardService.DumpLogAsync(filter, token: token).ConfigureAwait(false);
         return new ManagerResponse(true, Log: log);
     }
 
